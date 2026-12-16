@@ -12,6 +12,14 @@ import {
 import { setAudioModeAsync, useAudioPlayer } from 'expo-audio';
 import * as Haptics from 'expo-haptics';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { Accelerometer } from 'expo-sensors';
+
+// Motion control: a sudden jolt of the phone flaps. Measured as the change in acceleration
+// between two readings, in g, so slow tilting or holding the phone at an angle never triggers it.
+type ControlMode = 'tap' | 'motion';
+const FLICK_THRESHOLD_G = 0.55;
+const FLICK_COOLDOWN_MS = 220; // one flick shouldn't count as several flaps
+const SENSOR_INTERVAL_MS = 20;
 
 // Progress kept on the phone between launches.
 type Stats = {
@@ -158,7 +166,7 @@ export default function App() {
   const { width, height } = useWindowDimensions();
   const playH = height - GROUND;
   const playerX = width * 0.28;
-  const startY = playH * 0.68; // below the start-screen panel
+  const startY = playH * 0.8; // below the start-screen panel
 
   const gameOverSound = useAudioPlayer(GAME_OVER_SOUND);
   const flapSound = useAudioPlayer(FLAP_SOUND);
@@ -175,6 +183,8 @@ export default function App() {
   const statsRef = useRef<Stats>(EMPTY_STATS);
   const newBestRef = useRef(false);
   const [newBest, setNewBest] = useState(false);
+  const [controlMode, setControlMode] = useState<ControlMode>('tap');
+  const [motionAvailable, setMotionAvailable] = useState(false);
   const best = stats.best;
   const [coins, setCoins] = useState(0);
   // A copy of the game state taken each frame; the screen is drawn from this.
@@ -444,12 +454,50 @@ export default function App() {
     buzz(() => Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light));
   };
 
+  // Asked before every game: the start screen's buttons call this.
+  const startGame = (mode: ControlMode) => {
+    setControlMode(mode);
+    reset();
+    phaseRef.current = 'playing';
+    setPhase('playing');
+    flap();
+  };
+
+  // Keep the latest flap() for the sensor listener, which is set up once per game.
+  const flapRef = useRef(flap);
+  useEffect(() => {
+    flapRef.current = flap;
+  });
+
+  useEffect(() => {
+    Accelerometer.isAvailableAsync()
+      .then(setMotionAvailable)
+      .catch(() => setMotionAvailable(false));
+  }, []);
+
+  useEffect(() => {
+    if (phase !== 'playing' || controlMode !== 'motion') return;
+    Accelerometer.setUpdateInterval(SENSOR_INTERVAL_MS);
+    let last: { x: number; y: number; z: number } | null = null;
+    let lastFlick = 0;
+    const sub = Accelerometer.addListener((a) => {
+      if (last) {
+        const jolt = Math.hypot(a.x - last.x, a.y - last.y, a.z - last.z);
+        const now = Date.now();
+        if (jolt > FLICK_THRESHOLD_G && now - lastFlick > FLICK_COOLDOWN_MS) {
+          lastFlick = now;
+          if (phaseRef.current === 'playing') flapRef.current();
+        }
+      }
+      last = a;
+    });
+    return () => sub.remove();
+  }, [phase, controlMode]);
+
   const onTap = () => {
     if (phaseRef.current === 'ready') {
-      reset();
-      phaseRef.current = 'playing';
-      setPhase('playing');
-      flap();
+      // The start screen asks how to play; its buttons start the game.
+      return;
     } else if (phaseRef.current === 'playing') {
       flap();
     } else if (Date.now() - overAt.current > 700) {
@@ -589,11 +637,29 @@ export default function App() {
       )}
 
       {phase === 'ready' && (
-        <View style={styles.overlay} pointerEvents="none">
+        <View style={styles.overlay} pointerEvents="box-none">
           <View style={styles.panel}>
             <Text style={styles.title}>Fire Flap</Text>
-            <Text style={styles.hint}>Tap to fly. Don&apos;t touch the fire.</Text>
+            <Text style={styles.hint}>Don&apos;t touch the fire.</Text>
             <Text style={styles.best}>Grab 🪙 and skim the flames for bonus points</Text>
+            <Text style={styles.chooseTitle}>How do you want to fly?</Text>
+            <View style={styles.choices}>
+              <Pressable style={styles.choice} onPress={() => startGame('tap')}>
+                <Text style={styles.choiceIcon}>👆</Text>
+                <Text style={styles.choiceLabel}>Tap</Text>
+                <Text style={styles.choiceHint}>Tap the screen</Text>
+              </Pressable>
+              <Pressable
+                style={[styles.choice, !motionAvailable && styles.choiceDisabled]}
+                onPress={() => motionAvailable && startGame('motion')}
+              >
+                <Text style={styles.choiceIcon}>📱</Text>
+                <Text style={styles.choiceLabel}>Tap + Flick</Text>
+                <Text style={styles.choiceHint}>
+                  {motionAvailable ? 'Flick the phone up too' : 'No motion sensor'}
+                </Text>
+              </Pressable>
+            </View>
           {stats.games > 0 && (
             <View style={styles.records}>
               <Text style={styles.recordsTitle}>Your records</Text>
@@ -619,7 +685,7 @@ export default function App() {
               Score {score} · Level {levelFor(score)} · 🪙 {coins}
             </Text>
             <Text style={styles.best}>{newBest ? '🏆 New best!' : `Best ${best}`}</Text>
-            <Text style={styles.best}>Tap to try again</Text>
+            <Text style={styles.best}>Tap to continue</Text>
           </View>
         </View>
       )}
@@ -895,6 +961,22 @@ const styles = StyleSheet.create({
     borderRadius: 20,
     backgroundColor: 'rgba(12,4,6,0.62)',
   },
+  chooseTitle: { color: '#fff', fontSize: 16, fontWeight: '700', marginTop: 18 },
+  choices: { flexDirection: 'row', marginTop: 10 },
+  choice: {
+    width: 132,
+    marginHorizontal: 6,
+    paddingVertical: 12,
+    borderRadius: 16,
+    alignItems: 'center',
+    backgroundColor: 'rgba(255,120,40,0.22)',
+    borderWidth: 1.5,
+    borderColor: '#ff9a3c',
+  },
+  choiceDisabled: { opacity: 0.4 },
+  choiceIcon: { fontSize: 26 },
+  choiceLabel: { color: '#ffd23f', fontSize: 17, fontWeight: '800', marginTop: 4 },
+  choiceHint: { color: '#ffe2c9', fontSize: 12, marginTop: 2 },
   records: {
     marginTop: 22,
     paddingVertical: 12,
