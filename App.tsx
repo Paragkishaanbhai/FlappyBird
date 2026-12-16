@@ -35,6 +35,7 @@ const STATS_KEY = 'fireflap:stats';
 
 const BG = {
   sky: require('./assets/background/sky.png'),
+  moon: require('./assets/background/moon.png'),
   mountains: require('./assets/background/mountains.png'),
   smoke: require('./assets/background/smoke.png'),
   rocks: require('./assets/background/rocks.png'),
@@ -118,6 +119,7 @@ const gapFor = (level: number) => 190 - (level - 1) * 6; // px: 190 at level 1, 
 const swayFor = (level: number) => (level < 3 ? 0 : Math.min(70, (level - 2) * 14));
 const PILLAR_WIDTH = 74;
 const PILLAR_SPACING = 240; // horizontal distance between pillars
+// Sizes and speeds here are for a portrait phone; the game multiplies them by its world scale `k`.
 const PLAYER_SIZE = 46;
 const GROUND = 70;
 const HITBOX_INSET = 7; // forgive near-misses a little
@@ -164,9 +166,18 @@ type Snapshot = {
 
 export default function App() {
   const { width, height } = useWindowDimensions();
-  const playH = height - GROUND;
-  const playerX = width * 0.28;
+  const landscape = width > height;
+  const ground = landscape ? 44 : GROUND;
+  const playH = height - ground;
+  // World scale: 1 on a portrait phone; in landscape everything zooms out to fit the shorter height.
+  // Gravity and flap scale too, so a jump covers the same share of the screen and feels the same.
+  const k = Math.min(1, Math.max(0.6, playH / 850));
+  const playerSize = PLAYER_SIZE * k;
+  const pillarW = PILLAR_WIDTH * k;
+  const spacing = PILLAR_SPACING * k;
+  const playerX = width * (landscape ? 0.14 : 0.28);
   const startY = playH * 0.8; // below the start-screen panel
+  const MOON = 290 * k; // moon sprite size (the disc is about a fifth of it, the rest is haze)
 
   const gameOverSound = useAudioPlayer(GAME_OVER_SOUND);
   const flapSound = useAudioPlayer(FLAP_SOUND);
@@ -216,6 +227,7 @@ export default function App() {
   const deathAt = useRef(-10); // game time of the crash, for shake and flash
   const scroll = useRef(0);
   const lastSpark = useRef(0);
+  const gameScreen = useRef(''); // screen size the current game started on
 
   useEffect(() => {
     setAudioModeAsync({ playsInSilentMode: true }).catch(() => {});
@@ -232,9 +244,9 @@ export default function App() {
   // A new pillar uses the current level's settings, so pillars already on screen don't change.
   const newPillar = (x: number): Pillar => {
     const level = levelFor(scoreRef.current);
-    const gap = gapFor(level);
-    const sway = swayFor(level);
-    const margin = 90 + sway;
+    const gap = gapFor(level) * k;
+    const sway = swayFor(level) * k;
+    const margin = 90 * k + sway;
     const baseY = margin + Math.random() * (playH - gap - margin * 2);
     return {
       x,
@@ -251,7 +263,7 @@ export default function App() {
   };
 
   const addPopup = (text: string, color: string) => {
-    popups.current.push({ text, color, x: playerX, y: y.current - 20, born: time.current });
+    popups.current.push({ text, color, x: playerX, y: y.current - 20 * k, born: time.current });
   };
 
   const addPoints = (n: number) => {
@@ -273,8 +285,9 @@ export default function App() {
     pillars.current = [];
     sparks.current = [];
     popups.current = [];
-    for (let i = 0; i < 4; i++) {
-      pillars.current.push(newPillar(width + 120 + i * PILLAR_SPACING));
+    const count = Math.ceil((width + 120 * k) / spacing) + 2; // enough to fill a wide screen
+    for (let i = 0; i < count; i++) {
+      pillars.current.push(newPillar(width + 120 * k + i * spacing));
     }
     setScore(0);
     setCoins(0);
@@ -337,22 +350,34 @@ export default function App() {
       last = now;
       time.current += dt;
       const t = time.current;
-      const speed = speedFor(levelFor(scoreRef.current));
+      const speed = speedFor(levelFor(scoreRef.current)) * k;
+
+      // Rotating mid-game changes the whole layout: go back to the start screen, uncounted.
+      if (phaseRef.current !== 'ready' && gameScreen.current !== `${width}x${height}`) {
+        phaseRef.current = 'ready';
+        setPhase('ready');
+        pillars.current = [];
+        sparks.current = [];
+        popups.current = [];
+        vy.current = 0;
+      }
+
       // The world keeps drifting slowly on the start screen and stops after a crash.
       if (phaseRef.current === 'playing') scroll.current += speed * dt;
-      else if (phaseRef.current === 'ready') scroll.current += 40 * dt;
+      else if (phaseRef.current === 'ready') scroll.current += 40 * k * dt;
 
       if (phaseRef.current === 'playing') {
-        vy.current += GRAVITY * dt;
+        vy.current += GRAVITY * k * dt;
         y.current += vy.current * dt;
 
         // Hitbox for this frame.
-        const top = y.current + HITBOX_INSET;
-        const bottom = y.current + PLAYER_SIZE - HITBOX_INSET;
-        const left = playerX + HITBOX_INSET;
-        const right = playerX + PLAYER_SIZE - HITBOX_INSET;
-        const cx = playerX + PLAYER_SIZE / 2;
-        const cy = y.current + PLAYER_SIZE / 2;
+        const inset = HITBOX_INSET * k;
+        const top = y.current + inset;
+        const bottom = y.current + playerSize - inset;
+        const left = playerX + inset;
+        const right = playerX + playerSize - inset;
+        const cx = playerX + playerSize / 2;
+        const cy = y.current + playerSize / 2;
         let hit = bottom >= playH || top <= 0;
         let hitKind: number | null = null;
 
@@ -360,7 +385,7 @@ export default function App() {
           p.x -= speed * dt;
           p.gapY = p.baseY + Math.sin(t * 1.8 + p.swayPhase) * p.sway;
 
-          const overlapping = right > p.x && left < p.x + PILLAR_WIDTH;
+          const overlapping = right > p.x && left < p.x + pillarW;
           if (overlapping) {
             if (top < p.gapY || bottom > p.gapY + p.gap) {
               hit = true;
@@ -371,9 +396,9 @@ export default function App() {
 
           // Coin sits in the middle of the gap.
           if (p.coin === 'here') {
-            const coinX = p.x + PILLAR_WIDTH / 2;
+            const coinX = p.x + pillarW / 2;
             const coinY = p.gapY + p.gap / 2;
-            if (Math.hypot(coinX - cx, coinY - cy) < (PLAYER_SIZE + COIN_SIZE) / 2 - 4) {
+            if (Math.hypot(coinX - cx, coinY - cy) < ((PLAYER_SIZE + COIN_SIZE) / 2 - 4) * k) {
               p.coin = 'taken';
               coinsRef.current += 1;
               setCoins(coinsRef.current);
@@ -385,10 +410,10 @@ export default function App() {
             }
           }
 
-          if (!p.scored && p.x + PILLAR_WIDTH < playerX) {
+          if (!p.scored && p.x + pillarW < playerX) {
             p.scored = true;
             addPoints(1);
-            if (!hit && p.minClear < CLOSE_CALL_PX) {
+            if (!hit && p.minClear < CLOSE_CALL_PX * k) {
               addPoints(1);
               addPopup('CLOSE CALL! +1', '#ff7a1a');
               buzz(() => Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium));
@@ -397,35 +422,35 @@ export default function App() {
         }
         // Recycle pillars that left the screen.
         const first = pillars.current[0];
-        if (first && first.x < -PILLAR_WIDTH) {
+        if (first && first.x < -pillarW) {
           const lastPillar = pillars.current[pillars.current.length - 1];
           pillars.current.shift();
-          pillars.current.push(newPillar(lastPillar.x + PILLAR_SPACING));
+          pillars.current.push(newPillar(lastPillar.x + spacing));
         }
 
         // Spark trail behind the player.
         if (t - lastSpark.current > 0.03) {
           lastSpark.current = t;
-          sparks.current.push({ x: playerX + 6, y: cy + (Math.random() - 0.5) * 16, born: t });
+          sparks.current.push({ x: playerX + 6 * k, y: cy + (Math.random() - 0.5) * 16 * k, born: t });
         }
 
         if (hit) {
-          y.current = Math.min(y.current, playH - PLAYER_SIZE);
+          y.current = Math.min(y.current, playH - playerSize);
           endGame(hitKind);
         }
       } else if (phaseRef.current === 'ready') {
         // Gentle hover on the start screen.
-        y.current = startY + Math.sin(t * 3) * 10;
-      } else if (y.current < playH - PLAYER_SIZE) {
+        y.current = startY + Math.sin(t * 3) * 10 * k;
+      } else if (y.current < playH - playerSize) {
         // Fall to the ground after crashing.
-        vy.current += GRAVITY * dt;
-        y.current = Math.min(y.current + vy.current * dt, playH - PLAYER_SIZE);
+        vy.current += GRAVITY * k * dt;
+        y.current = Math.min(y.current + vy.current * dt, playH - playerSize);
       }
 
       // Sparks drift back with the world and fade; popups float up and fade.
       for (const s of sparks.current) s.x -= speed * 0.6 * dt;
       sparks.current = sparks.current.filter((s) => t - s.born < 0.45);
-      for (const p of popups.current) p.y -= 60 * dt;
+      for (const p of popups.current) p.y -= 60 * k * dt;
       popups.current = popups.current.filter((p) => t - p.born < 1);
 
       setView({
@@ -448,7 +473,7 @@ export default function App() {
   }, [width, height]);
 
   const flap = () => {
-    vy.current = FLAP_VELOCITY;
+    vy.current = FLAP_VELOCITY * k;
     flapSound.seekTo(0);
     flapSound.play();
     buzz(() => Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light));
@@ -457,6 +482,7 @@ export default function App() {
   // Asked before every game: the start screen's buttons call this.
   const startGame = (mode: ControlMode) => {
     setControlMode(mode);
+    gameScreen.current = `${width}x${height}`;
     reset();
     phaseRef.current = 'playing';
     setPhase('playing');
@@ -512,7 +538,7 @@ export default function App() {
   };
 
   const t = view.t;
-  const tilt = Math.max(-25, Math.min(80, view.vy / 9));
+  const tilt = Math.max(-25, Math.min(80, view.vy / (9 * k)));
   // Crash: shake for 0.4s and flash red for 0.3s.
   const sinceDeath = t - view.deathAt;
   const shake = sinceDeath < 0.4 ? (1 - sinceDeath / 0.4) * 14 : 0;
@@ -533,9 +559,13 @@ export default function App() {
       >
         {/* Background: sky, then layers that scroll slower the further away they are */}
         <Image source={BG.sky} resizeMode="stretch" style={{ position: 'absolute', left: 0, top: 0, width, height: playH }} />
-        <ParallaxStrip source={BG.mountains} tileW={600} tileH={240} bottom={playH - 50} width={width} offset={view.scroll * 0.06} />
-        <ParallaxStrip source={BG.smoke} tileW={500} tileH={180} bottom={playH - 110} width={width} offset={view.scroll * 0.15 + t * 12} />
-        <ParallaxStrip source={BG.rocks} tileW={420} tileH={170} bottom={playH} width={width} offset={view.scroll * 0.4} />
+        <Image
+          source={BG.moon}
+          style={{ position: 'absolute', left: width * 0.72 - MOON / 2, top: playH * 0.2 - MOON / 2, width: MOON, height: MOON }}
+        />
+        <ParallaxStrip source={BG.mountains} tileW={600 * k} tileH={240 * k} bottom={playH - 50 * k} width={width} offset={view.scroll * 0.06} />
+        <ParallaxStrip source={BG.smoke} tileW={500 * k} tileH={180 * k} bottom={playH - 110 * k} width={width} offset={view.scroll * 0.15 + t * 12 * k} />
+        <ParallaxStrip source={BG.rocks} tileW={420 * k} tileH={170 * k} bottom={playH} width={width} offset={view.scroll * 0.4} />
 
         {/* Embers drifting in the background */}
         {Array.from({ length: 14 }).map((_, i) => {
@@ -551,7 +581,7 @@ export default function App() {
 
         {view.pillars.map((p, i) => (
           <View key={i}>
-            <FirePillar x={p.x} top={0} height={p.gapY} flameAt="bottom" t={t + i} kind={OBSTACLES[p.kind]} />
+            <FirePillar x={p.x} top={0} height={p.gapY} flameAt="bottom" t={t + i} kind={OBSTACLES[p.kind]} k={k} />
             <FirePillar
               x={p.x}
               top={p.gapY + p.gap}
@@ -559,14 +589,17 @@ export default function App() {
               flameAt="top"
               t={t + i + 0.5}
               kind={OBSTACLES[p.kind]}
+              k={k}
             />
             {p.coin === 'here' && (
               <Text
                 style={[
                   styles.coin,
                   {
-                    left: p.x + PILLAR_WIDTH / 2 - COIN_SIZE / 2,
-                    top: p.gapY + p.gap / 2 - COIN_SIZE / 2,
+                    left: p.x + pillarW / 2 - (COIN_SIZE * k) / 2,
+                    top: p.gapY + p.gap / 2 - (COIN_SIZE * k) / 2,
+                    width: COIN_SIZE * k,
+                    fontSize: (COIN_SIZE - 4) * k,
                     transform: [{ scaleX: Math.cos(t * 5 + i) }], // spinning
                   },
                 ]}
@@ -579,7 +612,7 @@ export default function App() {
 
         {view.sparks.map((s, i) => {
           const age = (t - s.born) / 0.45;
-          const size = 10 * (1 - age) + 2;
+          const size = (10 * (1 - age) + 2) * k;
           return (
             <View
               key={`s${i}`}
@@ -600,17 +633,23 @@ export default function App() {
         })}
 
         <View
-          style={[styles.player, { left: playerX, top: view.y, transform: [{ rotate: `${tilt}deg` }] }]}
+          style={[
+            styles.player,
+            { left: playerX, top: view.y, width: playerSize, height: playerSize, transform: [{ rotate: `${tilt}deg` }] },
+          ]}
         >
           {PLAYER_IMAGE ? (
-            <Image source={PLAYER_IMAGE} style={styles.playerImage} />
+            <Image
+              source={PLAYER_IMAGE}
+              style={[styles.playerImage, { width: playerSize, height: playerSize, borderRadius: playerSize / 2 }]}
+            />
           ) : (
             <CartoonBird flap={phase === 'playing' && view.vy < 0} />
           )}
         </View>
 
         {/* Lava ground moves with the pillars */}
-        <ParallaxStrip source={BG.ground} tileW={300} tileH={GROUND} bottom={playH + GROUND} width={width} offset={view.scroll} />
+        <ParallaxStrip source={BG.ground} tileW={(300 * ground) / GROUND} tileH={ground} bottom={playH + ground} width={width} offset={view.scroll} />
 
         {view.popups.map((p, i) => (
           <Text
@@ -624,21 +663,29 @@ export default function App() {
 
       <View style={[StyleSheet.absoluteFill, styles.flash, { opacity: flash }]} pointerEvents="none" />
 
-      <Text style={[styles.score, { transform: [{ scale: scoreScale }] }]}>{score}</Text>
       {phase !== 'ready' && (
-        <Text style={styles.level}>
+        <Text style={[styles.score, landscape && styles.scoreLandscape, { transform: [{ scale: scoreScale }] }]}>
+          {score}
+        </Text>
+      )}
+      {phase !== 'ready' && (
+        <Text style={[styles.level, landscape && styles.levelLandscape]}>
           Level {levelFor(score)} · 🪙 {coins}
         </Text>
       )}
       {phase === 'playing' && t - view.levelUpAt < 1.5 && (
-        <Text style={[styles.levelUp, { opacity: 1 - (t - view.levelUpAt) / 1.5 }]} pointerEvents="none">
+        <Text
+          style={[styles.levelUp, landscape && styles.levelUpLandscape, { opacity: 1 - (t - view.levelUpAt) / 1.5 }]}
+          pointerEvents="none"
+        >
           LEVEL {levelFor(score)}!
         </Text>
       )}
 
       {phase === 'ready' && (
-        <View style={styles.overlay} pointerEvents="box-none">
-          <View style={styles.panel}>
+        <View style={[styles.overlay, landscape && styles.overlayLandscape]} pointerEvents="box-none">
+          <View style={[styles.panel, landscape && styles.panelRow]}>
+            <View style={styles.panelColumn}>
             <Text style={styles.title}>Fire Flap</Text>
             <Text style={styles.hint}>Don&apos;t touch the fire.</Text>
             <Text style={styles.best}>Grab 🪙 and skim the flames for bonus points</Text>
@@ -660,8 +707,9 @@ export default function App() {
                 </Text>
               </Pressable>
             </View>
+            </View>
           {stats.games > 0 && (
-            <View style={styles.records}>
+            <View style={[styles.records, landscape && styles.recordsSide]}>
               <Text style={styles.recordsTitle}>Your records</Text>
               <Text style={styles.recordsLine}>
                 Best score {stats.best} · Highest level {stats.bestLevel}
@@ -678,7 +726,7 @@ export default function App() {
         </View>
       )}
       {phase === 'over' && (
-        <View style={styles.overlay} pointerEvents="none">
+        <View style={[styles.overlay, landscape && styles.overlayCentered]} pointerEvents="none">
           <View style={styles.panel}>
             <Text style={styles.title}>Game over</Text>
             <Text style={styles.hint}>
@@ -700,6 +748,7 @@ function FirePillar({
   flameAt,
   t,
   kind,
+  k,
 }: {
   x: number;
   top: number;
@@ -707,21 +756,30 @@ function FirePillar({
   flameAt: 'top' | 'bottom';
   t: number;
   kind: ObstacleKind;
+  k: number; // world scale
 }) {
   if (height <= 0) return null;
+  const PILLAR_W = PILLAR_WIDTH * k;
+  const CAP_W = CAP_WIDTH * k;
+  const CAP_H = CAP_HEIGHT * k;
+  const TILE_H = BODY_TILE_H * k;
+  const FRAME_H = FLAME_FRAME_H * k;
+  const G_W = GLOW_W * k;
+  const G_H = GLOW_H * k;
+  const PIC = PICTURE_SIZE * k;
   const { palette, image, textures } = kind;
   const capAtBottom = flameAt === 'bottom'; // top pillar: its cap and flames face down into the gap
-  const capTop = capAtBottom ? top + height - CAP_HEIGHT : top;
-  const capLeft = x - (CAP_WIDTH - PILLAR_WIDTH) / 2;
+  const capTop = capAtBottom ? top + height - CAP_H : top;
+  const capLeft = x - (CAP_W - PILLAR_W) / 2;
   const flip = capAtBottom ? 1 : -1; // textures are drawn for a downward-facing cap
   // Picture sits on the pillar, a little back from the cap.
-  const imageTop = capAtBottom ? top + height - CAP_HEIGHT - 14 - PICTURE_SIZE : top + CAP_HEIGHT + 14;
+  const imageTop = capAtBottom ? top + height - CAP_H - 14 * k - PIC : top + CAP_H + 14 * k;
   return (
     <>
       {/* Column: rock texture repeated down its length */}
       {/* Tiles are stacked from the gap end, so the rock doesn't slide when a moving gap changes the height. */}
-      <View style={[styles.pillar, { left: x, top, height }]}>
-        {Array.from({ length: Math.ceil(height / BODY_TILE_H) }).map((_, i) => (
+      <View style={[styles.pillar, { left: x, top, height, width: PILLAR_W }]}>
+        {Array.from({ length: Math.ceil(height / TILE_H) }).map((_, i) => (
           <Image
             key={i}
             source={textures.body}
@@ -729,9 +787,9 @@ function FirePillar({
             style={{
               position: 'absolute',
               left: 0,
-              top: capAtBottom ? height - (i + 1) * BODY_TILE_H : i * BODY_TILE_H,
-              width: PILLAR_WIDTH,
-              height: BODY_TILE_H,
+              top: capAtBottom ? height - (i + 1) * TILE_H : i * TILE_H,
+              width: PILLAR_W,
+              height: TILE_H,
             }}
           />
         ))}
@@ -742,18 +800,18 @@ function FirePillar({
         source={textures.glow}
         style={{
           position: 'absolute',
-          left: x + PILLAR_WIDTH / 2 - GLOW_W / 2,
-          top: (capAtBottom ? capTop + CAP_HEIGHT : capTop) - GLOW_H / 2,
-          width: GLOW_W,
-          height: GLOW_H,
+          left: x + PILLAR_W / 2 - G_W / 2,
+          top: (capAtBottom ? capTop + CAP_H : capTop) - G_H / 2,
+          width: G_W,
+          height: G_H,
           opacity: 0.75 + 0.25 * Math.sin(t * 9),
         }}
       />
 
-      {image && height > PICTURE_SIZE + CAP_HEIGHT + 40 && (
+      {image && height > PIC + CAP_H + 40 * k && (
         <Image
           source={image}
-          style={[styles.picture, { left: x + (PILLAR_WIDTH - PICTURE_SIZE) / 2, top: imageTop, borderColor: palette.hot }]}
+          style={[styles.picture, { left: x + (PILLAR_W - PIC) / 2, top: imageTop, width: PIC, height: PIC, borderRadius: PIC / 2, borderColor: palette.hot }]}
         />
       )}
 
@@ -762,9 +820,9 @@ function FirePillar({
         style={{
           position: 'absolute',
           left: capLeft,
-          top: capAtBottom ? capTop + CAP_HEIGHT - 6 : capTop - FLAME_FRAME_H + 6,
-          width: CAP_WIDTH,
-          height: FLAME_FRAME_H,
+          top: capAtBottom ? capTop + CAP_H - 6 * k : capTop - FRAME_H + 6 * k,
+          width: CAP_W,
+          height: FRAME_H,
           overflow: 'hidden',
           transform: [{ scaleY: -flip }], // fire is drawn rising; flip it on the top pillars
         }}
@@ -772,9 +830,9 @@ function FirePillar({
         <Image
           source={textures.flames}
           style={{
-            width: CAP_WIDTH,
-            height: FLAME_FRAME_H * FLAME_FRAMES,
-            transform: [{ translateY: -(Math.floor(t * FLAME_FPS) % FLAME_FRAMES) * FLAME_FRAME_H }],
+            width: CAP_W,
+            height: FRAME_H * FLAME_FRAMES,
+            transform: [{ translateY: -(Math.floor(t * FLAME_FPS) % FLAME_FRAMES) * FRAME_H }],
           }}
         />
       </View>
@@ -786,8 +844,8 @@ function FirePillar({
           position: 'absolute',
           left: capLeft,
           top: capTop,
-          width: CAP_WIDTH,
-          height: CAP_HEIGHT,
+          width: CAP_W,
+          height: CAP_H,
           transform: [{ scaleY: flip }],
         }}
       />
@@ -843,7 +901,7 @@ const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: '#1a0b0b', overflow: 'hidden' },
   ember: { position: 'absolute', width: 4, height: 4, borderRadius: 2, backgroundColor: '#ff9a3c' },
 
-  pillar: { position: 'absolute', width: PILLAR_WIDTH, overflow: 'hidden' },
+  pillar: { position: 'absolute', overflow: 'hidden' },
 
   player: { position: 'absolute', width: PLAYER_SIZE, height: PLAYER_SIZE },
   playerImage: {
@@ -918,6 +976,9 @@ const styles = StyleSheet.create({
     textShadowColor: '#000',
     textShadowRadius: 4,
   },
+  scoreLandscape: { top: 6, fontSize: 44 },
+  levelLandscape: { top: 62, fontSize: 16 },
+  levelUpLandscape: { top: 96, fontSize: 32 },
   levelUp: {
     position: 'absolute',
     top: 230,
@@ -954,6 +1015,11 @@ const styles = StyleSheet.create({
   title: { color: '#ffd23f', fontSize: 46, fontWeight: '900', textShadowColor: '#000', textShadowRadius: 8 },
   hint: { color: '#fff', fontSize: 18, marginTop: 10 },
   best: { color: '#ffb27a', fontSize: 16, marginTop: 8 },
+  overlayLandscape: { paddingTop: 0, justifyContent: 'center', paddingBottom: 20 },
+  overlayCentered: { paddingTop: 0, justifyContent: 'center' },
+  panelRow: { flexDirection: 'row', alignItems: 'center', paddingVertical: 12 },
+  panelColumn: { alignItems: 'center' },
+  recordsSide: { marginTop: 0, marginLeft: 22 },
   panel: {
     alignItems: 'center',
     paddingVertical: 18,

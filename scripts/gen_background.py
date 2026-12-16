@@ -79,13 +79,19 @@ clouds = fbm2d(H, W, 4, 3, 6)
 sky = sky * (0.75 + 0.5 * clouds[..., None])
 stars = (rng.random((H, W)) > 0.9985) & (v < 0.5)
 sky[stars] = [255, 225, 200]
-mx, my, mr = W * 0.72, H * 0.2, 11 * S
-d = np.hypot(xx - mx, yy - my)
-sky = lerp(sky, (255, 120, 70), np.clip(1 - d / (mr * 4), 0, 1) ** 2 * 0.35)  # halo
-disc = np.clip((mr - d) / (1.5 * S), 0, 1)
-veil = np.clip((clouds - 0.45) / 0.25, 0, 1)  # smoke drifting across the moon
-sky = lerp(sky, lerp((235, 120, 80), (200, 80, 60), clouds), disc * (0.85 - 0.5 * veil))  # disc
 save(sky, np.ones((H, W)), 'sky')
+
+# 1b. Moon: its own sprite, so it stays round however the sky is stretched (portrait or landscape).
+M = 100 * S
+yy, xx = np.mgrid[0:M, 0:M]
+d = np.hypot(xx - M / 2, yy - M / 2)
+mr = 11 * S
+mist = fbm2d(M, M, 3, 3, 5)
+veil = np.clip((mist - 0.45) / 0.25, 0, 1)  # smoke drifting across the moon
+disc = np.clip((mr - d) / (1.5 * S), 0, 1) * (0.85 - 0.5 * veil)
+halo = np.clip(1 - d / (mr * 4), 0, 1) ** 2 * 0.35
+col = lerp((255, 120, 70), lerp((235, 120, 80), (200, 80, 60), mist), disc / np.maximum(disc + halo, 1e-6))
+save(col, np.clip(disc + halo * (1 - disc), 0, 1), 'moon')
 
 # 2. Far volcano range: tiles horizontally.
 W, H = 600 * S, 240 * S
