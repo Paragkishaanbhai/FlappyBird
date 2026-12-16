@@ -9,17 +9,25 @@ import {
   useWindowDimensions,
   View,
 } from 'react-native';
-import { setAudioModeAsync, useAudioPlayer } from 'expo-audio';
+import { requestRecordingPermissionsAsync, setAudioModeAsync, useAudioPlayer, useAudioStream } from 'expo-audio';
 import * as Haptics from 'expo-haptics';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Accelerometer } from 'expo-sensors';
 
 // Motion control: a sudden jolt of the phone flaps. Measured as the change in acceleration
 // between two readings, in g, so slow tilting or holding the phone at an angle never triggers it.
-type ControlMode = 'tap' | 'motion';
+type ControlMode = 'tap' | 'motion' | 'voice';
 const FLICK_THRESHOLD_G = 0.55;
 const FLICK_COOLDOWN_MS = 220; // one flick shouldn't count as several flaps
 const SENSOR_INTERVAL_MS = 20;
+// Voice: a shout flaps, a louder shout flaps harder, and holding the shout keeps flapping.
+const VOICE_SAMPLE_RATE = 16000;
+const VOICE_MIN_RMS = 0.04; // never trigger below this, however quiet the room is
+const VOICE_OVER_NOISE = 4; // ...and only when this many times louder than the room's background noise
+const VOICE_COOLDOWN_MS = 230;
+// After the game plays a sound, the mic ignores itself for this long so the speaker can't trigger a flap.
+const FLAP_SOUND_MS = 170;
+const COIN_SOUND_MS = 400;
 
 // Progress kept on the phone between launches.
 type Stats = {
@@ -32,6 +40,7 @@ type Stats = {
 };
 const EMPTY_STATS: Stats = { best: 0, bestLevel: 0, lastScore: 0, lastLevel: 0, totalCoins: 0, games: 0 };
 const STATS_KEY = 'fireflap:stats';
+const SETTINGS_KEY = 'fireflap:settings'; // { muted }
 
 const BG = {
   sky: require('./assets/background/sky.png'),
@@ -52,7 +61,7 @@ const buzz = (fn: () => Promise<void>) => {
 const PLAYER_IMAGE: ImageSourcePropType | null = require('./assets/player.png');
 
 // Played on game over. Swap in any clip by changing this path.
-const GAME_OVER_SOUND = require('./assets/sounds/faaah.mp3');
+const GAME_OVER_SOUND = require('./assets/sounds/faaah.wav'); // faaah.mp3 with its leading silence cut, so it plays on impact
 const FLAP_SOUND = require('./assets/sounds/flap.wav');
 const COIN_SOUND = require('./assets/sounds/coin.wav');
 
@@ -105,7 +114,6 @@ const OBSTACLES: ObstacleKind[] = [
     sound: require('./assets/sounds/hit-3.wav'),
   },
 ];
-const FAAAH_DELAY_MS = 600; // after an obstacle's crash sound, "faaah" follows
 
 const GRAVITY = 1800; // px/s²
 const FLAP_VELOCITY = -560; // px/s
@@ -162,6 +170,7 @@ type Snapshot = {
   scoreAt: number;
   deathAt: number;
   scroll: number; // how far the world has scrolled, for the background
+  mic: number; // mic loudness 0..1, for the meter in voice games
 };
 
 export default function App() {
@@ -186,7 +195,6 @@ export default function App() {
   const hitSound1 = useAudioPlayer(OBSTACLES[1].sound);
   const hitSound2 = useAudioPlayer(OBSTACLES[2].sound);
   const hitSounds = [hitSound0, hitSound1, hitSound2];
-  const faaahTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [phase, setPhase] = useState<Phase>('ready');
   const [score, setScore] = useState(0);
@@ -196,6 +204,13 @@ export default function App() {
   const [newBest, setNewBest] = useState(false);
   const [controlMode, setControlMode] = useState<ControlMode>('tap');
   const [motionAvailable, setMotionAvailable] = useState(false);
+  const [micDenied, setMicDenied] = useState(false);
+  const [muted, setMuted] = useState(false);
+  const mutedRef = useRef(false);
+  const micLevel = useRef(0);
+  const noiseFloor = useRef(0.01);
+  const lastShout = useRef(0);
+  const micIgnoreUntil = useRef(0);
   const best = stats.best;
   const [coins, setCoins] = useState(0);
   // A copy of the game state taken each frame; the screen is drawn from this.
@@ -210,6 +225,7 @@ export default function App() {
     scoreAt: -10,
     deathAt: -10,
     scroll: 0,
+    mic: 0,
   });
 
   const y = useRef(startY);
@@ -239,7 +255,33 @@ export default function App() {
         setStats(saved);
       })
       .catch(() => {}); // unreadable save: start fresh
+    AsyncStorage.getItem(SETTINGS_KEY)
+      .then((raw) => {
+        if (!raw) return;
+        const saved = JSON.parse(raw) as { muted?: boolean };
+        mutedRef.current = !!saved.muted;
+        setMuted(mutedRef.current);
+      })
+      .catch(() => {});
   }, []);
+
+  const allSounds = [gameOverSound, flapSound, coinSound, ...hitSounds];
+
+  // ms: how long the mic should ignore the speaker after this sound starts (voice games).
+  const playSound = (player: ReturnType<typeof useAudioPlayer>, ms = 0) => {
+    if (mutedRef.current) return;
+    player.seekTo(0);
+    player.play();
+    micIgnoreUntil.current = Math.max(micIgnoreUntil.current, Date.now() + ms);
+  };
+
+  const toggleMute = () => {
+    mutedRef.current = !mutedRef.current;
+    setMuted(mutedRef.current);
+    if (mutedRef.current) allSounds.forEach((player) => player.pause());
+    AsyncStorage.setItem(SETTINGS_KEY, JSON.stringify({ muted: mutedRef.current })).catch(() => {});
+    buzz(() => Haptics.selectionAsync());
+  };
 
   // A new pillar uses the current level's settings, so pillars already on screen don't change.
   const newPillar = (x: number): Pillar => {
@@ -296,10 +338,6 @@ export default function App() {
     deathAt.current = -10;
   };
 
-  const playFaaah = () => {
-    gameOverSound.seekTo(0);
-    gameOverSound.play();
-  };
 
   // hitKind: which obstacle was hit, or null for the ground/ceiling.
   const endGame = (hitKind: number | null) => {
@@ -324,22 +362,10 @@ export default function App() {
     AsyncStorage.setItem(STATS_KEY, JSON.stringify(next)).catch(() => {});
     buzz(() => Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Heavy));
     buzz(() => Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error));
-    if (hitKind === null) {
-      playFaaah();
-    } else {
-      const hitSound = hitSounds[hitKind];
-      hitSound.seekTo(0);
-      hitSound.play();
-      faaahTimer.current = setTimeout(playFaaah, FAAAH_DELAY_MS);
-    }
+    // "Faaah" starts the instant the player crashes; an obstacle's own crash sound plays along with it.
+    playSound(gameOverSound);
+    if (hitKind !== null) playSound(hitSounds[hitKind]);
   };
-
-  useEffect(
-    () => () => {
-      if (faaahTimer.current) clearTimeout(faaahTimer.current);
-    },
-    [],
-  );
 
   // Main game loop.
   useEffect(() => {
@@ -404,8 +430,7 @@ export default function App() {
               setCoins(coinsRef.current);
               addPoints(1);
               addPopup('+1 🪙', '#ffe066');
-              coinSound.seekTo(0);
-              coinSound.play();
+              playSound(coinSound, COIN_SOUND_MS);
               buzz(() => Haptics.selectionAsync());
             }
           }
@@ -464,6 +489,7 @@ export default function App() {
         scoreAt: scoreAt.current,
         deathAt: deathAt.current,
         scroll: scroll.current,
+        mic: micLevel.current,
       });
       raf = requestAnimationFrame(loop);
     };
@@ -472,10 +498,10 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [width, height]);
 
-  const flap = () => {
-    vy.current = FLAP_VELOCITY * k;
-    flapSound.seekTo(0);
-    flapSound.play();
+  // strength: 1 for a tap or flick; a voice flap is weaker or stronger with loudness.
+  const flap = (strength = 1) => {
+    vy.current = FLAP_VELOCITY * k * strength;
+    playSound(flapSound, FLAP_SOUND_MS);
     buzz(() => Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light));
   };
 
@@ -519,6 +545,63 @@ export default function App() {
     });
     return () => sub.remove();
   }, [phase, controlMode]);
+
+  // Voice: measure the loudness of each mic buffer and flap on a shout.
+  const { stream: micStream } = useAudioStream({
+    sampleRate: VOICE_SAMPLE_RATE,
+    channels: 1,
+    encoding: 'float32',
+    onBuffer: (buf) => {
+      const samples = new Float32Array(buf.data, 0, Math.floor(buf.data.byteLength / 4));
+      if (samples.length === 0) return;
+      let sum = 0;
+      for (let i = 0; i < samples.length; i++) sum += samples[i] * samples[i];
+      const rms = Math.sqrt(sum / samples.length);
+      const now = Date.now();
+      if (now < micIgnoreUntil.current) return; // the game's own sound
+      const threshold = Math.max(VOICE_MIN_RMS, noiseFloor.current * VOICE_OVER_NOISE);
+      micLevel.current = Math.min(1, rms / (threshold * 2.5));
+      if (rms < threshold) {
+        // Learn the room's background noise, from quiet moments only.
+        noiseFloor.current = noiseFloor.current * 0.95 + rms * 0.05;
+        return;
+      }
+      if (phaseRef.current !== 'playing' || now - lastShout.current < VOICE_COOLDOWN_MS) return;
+      lastShout.current = now;
+      flapRef.current(Math.min(1.25, 0.8 + 0.15 * (rms / threshold)));
+    },
+  });
+
+  useEffect(() => {
+    if (phase !== 'playing' || controlMode !== 'voice') return;
+    let cancelled = false;
+    noiseFloor.current = 0.01;
+    micLevel.current = 0;
+    setAudioModeAsync({ playsInSilentMode: true, allowsRecording: true })
+      .then(() => (cancelled ? undefined : micStream.start()))
+      .then(() => {
+        if (cancelled) micStream.stop(); // the game ended while the mic was starting
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      try {
+        micStream.stop();
+      } catch {
+        // wasn't started
+      }
+      micLevel.current = 0;
+      setAudioModeAsync({ playsInSilentMode: true, allowsRecording: false }).catch(() => {});
+    };
+  }, [phase, controlMode, micStream]);
+
+  const startVoiceGame = async () => {
+    const granted = await requestRecordingPermissionsAsync()
+      .then((r) => r.granted)
+      .catch(() => false);
+    setMicDenied(!granted);
+    if (granted && phaseRef.current === 'ready') startGame('voice');
+  };
 
   const onTap = () => {
     if (phaseRef.current === 'ready') {
@@ -703,8 +786,13 @@ export default function App() {
                 <Text style={styles.choiceIcon}>📱</Text>
                 <Text style={styles.choiceLabel}>Tap + Flick</Text>
                 <Text style={styles.choiceHint}>
-                  {motionAvailable ? 'Flick the phone up too' : 'No motion sensor'}
+                  {motionAvailable ? 'Flick phone up' : 'No motion sensor'}
                 </Text>
+              </Pressable>
+              <Pressable style={styles.choice} onPress={startVoiceGame}>
+                <Text style={styles.choiceIcon}>🎤</Text>
+                <Text style={styles.choiceLabel}>Tap + Voice</Text>
+                <Text style={styles.choiceHint}>{micDenied ? 'Allow the mic to play' : 'Shout to fly'}</Text>
               </Pressable>
             </View>
             </View>
@@ -725,6 +813,25 @@ export default function App() {
           </View>
         </View>
       )}
+      {phase === 'playing' && controlMode === 'voice' && (
+        <View style={[styles.micMeter, { bottom: ground + 12 }]} pointerEvents="none">
+          <Text style={styles.micIcon}>🎤</Text>
+          <View style={styles.micTrack}>
+            <View style={[styles.micFill, { width: `${Math.round(view.mic * 100)}%` }]} />
+          </View>
+        </View>
+      )}
+
+      <Pressable
+        style={[styles.muteButton, { top: landscape ? 44 : 56 }]}
+        onPress={toggleMute}
+        hitSlop={10}
+        accessibilityRole="button"
+        accessibilityLabel={muted ? 'Turn sound on' : 'Turn sound off'}
+      >
+        <Text style={styles.muteIcon}>{muted ? '🔇' : '🔊'}</Text>
+      </Pressable>
+
       {phase === 'over' && (
         <View style={[styles.overlay, landscape && styles.overlayCentered]} pointerEvents="none">
           <View style={styles.panel}>
@@ -1030,8 +1137,8 @@ const styles = StyleSheet.create({
   chooseTitle: { color: '#fff', fontSize: 16, fontWeight: '700', marginTop: 18 },
   choices: { flexDirection: 'row', marginTop: 10 },
   choice: {
-    width: 132,
-    marginHorizontal: 6,
+    width: 104,
+    marginHorizontal: 4,
     paddingVertical: 12,
     borderRadius: 16,
     alignItems: 'center',
@@ -1041,8 +1148,25 @@ const styles = StyleSheet.create({
   },
   choiceDisabled: { opacity: 0.4 },
   choiceIcon: { fontSize: 26 },
-  choiceLabel: { color: '#ffd23f', fontSize: 17, fontWeight: '800', marginTop: 4 },
-  choiceHint: { color: '#ffe2c9', fontSize: 12, marginTop: 2 },
+  choiceLabel: { color: '#ffd23f', fontSize: 15, fontWeight: '800', marginTop: 4 },
+  choiceHint: { color: '#ffe2c9', fontSize: 11.5, marginTop: 2, textAlign: 'center', paddingHorizontal: 4 },
+  muteButton: {
+    position: 'absolute',
+    right: 14,
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: 'rgba(0,0,0,0.45)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,160,80,0.45)',
+  },
+  muteIcon: { fontSize: 20 },
+  micMeter: { position: 'absolute', left: 14, flexDirection: 'row', alignItems: 'center', opacity: 0.85 },
+  micIcon: { fontSize: 18, marginRight: 6 },
+  micTrack: { width: 90, height: 8, borderRadius: 4, backgroundColor: 'rgba(0,0,0,0.5)', overflow: 'hidden' },
+  micFill: { height: 8, borderRadius: 4, backgroundColor: '#ffd23f' },
   records: {
     marginTop: 22,
     paddingVertical: 12,
