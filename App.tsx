@@ -15,6 +15,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Accelerometer } from 'expo-sensors';
 import { Directory, File, Paths } from 'expo-file-system';
 import * as Updates from 'expo-updates';
+import * as ImagePicker from 'expo-image-picker';
 
 // Motion control: a sudden jolt of the phone flaps. Measured as the change in acceleration
 // between two readings, in g, so slow tilting or holding the phone at an angle never triggers it.
@@ -58,7 +59,7 @@ type Stats = {
 };
 const EMPTY_STATS: Stats = { best: 0, bestLevel: 0, lastScore: 0, lastLevel: 0, totalCoins: 0, games: 0 };
 const STATS_KEY = 'fireflap:stats';
-const SETTINGS_KEY = 'fireflap:settings'; // { muted, catchphrase }
+const SETTINGS_KEY = 'fireflap:settings'; // { muted, catchphrase, character, photo }
 
 const BG = {
   sky: require('./assets/background/sky.png'),
@@ -67,6 +68,8 @@ const BG = {
   smoke: require('./assets/background/smoke.png'),
   rocks: require('./assets/background/rocks.png'),
   ground: require('./assets/background/ground.png'),
+  lavaGlow: require('./assets/background/lava-glow.png'),
+  lavaWave: require('./assets/background/lava-wave.png'),
 };
 
 // Haptics are a nice-to-have: never let a failure interrupt the game.
@@ -74,9 +77,17 @@ const buzz = (fn: () => Promise<void>) => {
   fn().catch(() => {});
 };
 
-// To use your own character, put a square PNG at assets/player.png and change this line to:
-// const PLAYER_IMAGE: ImageSourcePropType | null = require('./assets/player.png');
-const PLAYER_IMAGE: ImageSourcePropType | null = require('./assets/player.png');
+// Characters, chosen on the start screen. The hitbox is always the PLAYER_SIZE circle.
+type Character = 'eagle' | 'face' | 'photo';
+const FACE_IMAGE: ImageSourcePropType = require('./assets/player.png');
+// Burning eagle: a sheet of EAGLE_FRAMES wing-flap frames stacked top to bottom (scripts/gen_eagle.py).
+const EAGLE_SHEET = require('./assets/player/eagle.png');
+const EAGLE_FRAMES = 8;
+const EAGLE_ASPECT = 1.5; // frame width / height
+const EAGLE_SCALE = 2.2; // frame width, in player sizes
+const EAGLE_BODY = { x: 150 / 270, y: 112 / 180 }; // where the body sits in a frame, as fractions
+const WING_SOUND = require('./assets/sounds/wing.wav'); // the eagle's flap (scripts/gen_wing_sound.py)
+const WING_SOUND_MS = 250; // the loud part; the soft tail is below the voice threshold
 
 // Played on game over. Swap in any clip by changing this path.
 const GAME_OVER_SOUND = require('./assets/sounds/faaah.wav'); // faaah.mp3 with its leading silence cut, so it plays on impact
@@ -148,6 +159,7 @@ const PILLAR_SPACING = 240; // horizontal distance between pillars
 // Sizes and speeds here are for a portrait phone; the game multiplies them by its world scale `k`.
 const PLAYER_SIZE = 46;
 const GROUND = 70;
+const LAVA_TOP = 24; // the lava's rolling surface rises this far above the ground line (looks only, no collision)
 const HITBOX_INSET = 7; // forgive near-misses a little
 const COIN_CHANCE = 0.5; // share of gaps that hold a coin
 const COIN_SIZE = 30;
@@ -209,6 +221,10 @@ export default function App() {
   const gameOverSound = useAudioPlayer(GAME_OVER_SOUND);
   const catchPlayer = useAudioPlayer(null);
   const flapSound = useAudioPlayer(FLAP_SOUND);
+  // Two wing players take turns, so a quick second flap doesn't cut the last whoosh off mid-sound.
+  const wingSoundA = useAudioPlayer(WING_SOUND);
+  const wingSoundB = useAudioPlayer(WING_SOUND);
+  const nextWing = useRef(0);
   const coinSound = useAudioPlayer(COIN_SOUND);
   const hitSound0 = useAudioPlayer(OBSTACLES[0].sound);
   const hitSound1 = useAudioPlayer(OBSTACLES[1].sound);
@@ -226,6 +242,10 @@ export default function App() {
   const [micDenied, setMicDenied] = useState(false);
   const [muted, setMuted] = useState(false);
   const [catchOn, setCatchOn] = useState(true);
+  const [character, setCharacter] = useState<Character>('eagle');
+  const characterRef = useRef<Character>('eagle');
+  const [photo, setPhoto] = useState<string | null>(null); // file name of the player's own photo
+  const photoRef = useRef<string | null>(null);
   // Over-the-air updates: checked and downloaded on launch; applied on the next start, or now with the button.
   const { isUpdatePending } = Updates.useUpdates();
   const catchOnRef = useRef(true);
@@ -293,16 +313,22 @@ export default function App() {
     AsyncStorage.getItem(SETTINGS_KEY)
       .then((raw) => {
         if (!raw) return;
-        const saved = JSON.parse(raw) as { muted?: boolean; catchphrase?: boolean };
+        const saved = JSON.parse(raw) as { muted?: boolean; catchphrase?: boolean; character?: Character; photo?: string };
         mutedRef.current = !!saved.muted;
         setMuted(mutedRef.current);
         catchOnRef.current = saved.catchphrase !== false; // on unless turned off
         setCatchOn(catchOnRef.current);
+        const savedPhoto = saved.photo && new File(Paths.document, saved.photo).exists ? saved.photo : null;
+        photoRef.current = savedPhoto;
+        setPhoto(savedPhoto);
+        const savedCharacter = saved.character === 'photo' && !savedPhoto ? 'eagle' : (saved.character ?? 'eagle');
+        characterRef.current = savedCharacter;
+        setCharacter(savedCharacter);
       })
       .catch(() => {});
   }, []);
 
-  const allSounds = [gameOverSound, flapSound, coinSound, catchPlayer, ...hitSounds];
+  const allSounds = [gameOverSound, flapSound, wingSoundA, wingSoundB, coinSound, catchPlayer, ...hitSounds];
 
   // ms: how long the mic should ignore the speaker after this sound starts (voice games).
   const playSound = (player: ReturnType<typeof useAudioPlayer>, ms = 0) => {
@@ -313,7 +339,12 @@ export default function App() {
   };
 
   const saveSettings = () => {
-    const settings = { muted: mutedRef.current, catchphrase: catchOnRef.current };
+    const settings = {
+      muted: mutedRef.current,
+      catchphrase: catchOnRef.current,
+      character: characterRef.current,
+      photo: photoRef.current,
+    };
     AsyncStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)).catch(() => {});
   };
 
@@ -323,6 +354,45 @@ export default function App() {
     if (mutedRef.current) allSounds.forEach((player) => player.pause());
     saveSettings();
     buzz(() => Haptics.selectionAsync());
+  };
+
+  const chooseCharacter = (c: Character) => {
+    characterRef.current = c;
+    setCharacter(c);
+    saveSettings();
+    buzz(() => Haptics.selectionAsync());
+  };
+
+  // Play as any photo: picked from the gallery, cropped square, and kept in the app's own files.
+  const pickPhoto = async () => {
+    const result = await ImagePicker.launchImageLibraryAsync({
+      mediaTypes: ['images'],
+      allowsEditing: true,
+      aspect: [1, 1],
+      quality: 0.7,
+    }).catch(() => null); // picker unavailable: keep the current character
+    const picked = result && !result.canceled ? result.assets[0] : null;
+    if (!picked) return;
+    try {
+      const name = `player-photo-${clockMs()}.jpg`; // a new name each time, so the picture refreshes
+      new File(picked.uri).copySync(new File(Paths.document, name));
+      const old = photoRef.current;
+      if (old) {
+        const oldFile = new File(Paths.document, old);
+        if (oldFile.exists) oldFile.delete();
+      }
+      photoRef.current = name;
+      setPhoto(name);
+      chooseCharacter('photo');
+    } catch {
+      // couldn't copy the picture; keep the current character
+    }
+  };
+
+  // The photo button picks a photo when there isn't one yet, or changes it when it's already chosen.
+  const onCharacterPress = (c: Character) => {
+    if (c === 'photo' && (!photoRef.current || characterRef.current === 'photo')) pickPhoto();
+    else chooseCharacter(c);
   };
 
   // Catchphrase off: nothing is recorded, and "faaah" plays at a crash. Saved clips stay until "Forget my voice".
@@ -642,7 +712,11 @@ export default function App() {
   // strength: 1 for a tap or flick; a voice flap is weaker or stronger with loudness.
   const flap = (strength = 1) => {
     vy.current = FLAP_VELOCITY * k * strength;
-    playSound(flapSound, FLAP_SOUND_MS);
+    if (characterRef.current === 'eagle') {
+      playSound(nextWing.current === 0 ? wingSoundA : wingSoundB, WING_SOUND_MS);
+      nextWing.current = 1 - nextWing.current;
+    }
+    else playSound(flapSound, FLAP_SOUND_MS);
     buzz(() => Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light));
   };
 
@@ -891,18 +965,48 @@ export default function App() {
             { left: playerX, top: view.y, width: playerSize, height: playerSize, transform: [{ rotate: `${tilt}deg` }] },
           ]}
         >
-          {PLAYER_IMAGE ? (
-            <Image
-              source={PLAYER_IMAGE}
-              style={[styles.playerImage, { width: playerSize, height: playerSize, borderRadius: playerSize / 2 }]}
+          {character === 'eagle' ? (
+            <EagleSprite
+              size={playerSize}
+              // beats fast while climbing, glides slower while falling, wings spread when it's down
+              frame={phase === 'over' ? 2 : Math.floor(t * (phase === 'playing' && view.vy < 0 ? 18 : 9)) % EAGLE_FRAMES}
             />
           ) : (
-            <CartoonBird flap={phase === 'playing' && view.vy < 0} />
+            <Image
+              source={character === 'photo' && photo ? { uri: new File(Paths.document, photo).uri } : FACE_IMAGE}
+              style={[styles.playerImage, { width: playerSize, height: playerSize, borderRadius: playerSize / 2 }]}
+            />
           )}
         </View>
 
-        {/* Lava ground moves with the pillars */}
-        <ParallaxStrip source={BG.ground} tileW={(300 * ground) / GROUND} tileH={ground} bottom={playH + ground} width={width} offset={view.scroll} />
+        {/* Lava ground moves with the pillars; a darker crest behind it rolls the other way so the surface churns */}
+        <ParallaxStrip
+          source={BG.lavaWave}
+          tileW={(300 * ground) / GROUND}
+          tileH={((GROUND + LAVA_TOP) * ground) / GROUND}
+          bottom={playH + ground}
+          width={width}
+          offset={view.scroll * 1.25 - t * 45}
+        />
+        <ParallaxStrip
+          source={BG.ground}
+          tileW={(300 * ground) / GROUND}
+          tileH={((GROUND + LAVA_TOP) * ground) / GROUND}
+          bottom={playH + ground}
+          width={width}
+          offset={view.scroll}
+        />
+        {/* Molten glow drifting over it at its own speed and pulsing, so the lava looks liquid */}
+        <View style={[StyleSheet.absoluteFill, { opacity: 0.6 + 0.3 * Math.sin(t * 3.5) }]} pointerEvents="none">
+          <ParallaxStrip
+            source={BG.lavaGlow}
+            tileW={(300 * ground) / GROUND}
+            tileH={ground}
+            bottom={playH + ground}
+            width={width}
+            offset={view.scroll * 0.6 + t * 35}
+          />
+        </View>
 
         {view.popups.map((p, i) => (
           <Text
@@ -936,7 +1040,7 @@ export default function App() {
       )}
 
       {phase === 'ready' && (
-        <View style={[styles.overlay, landscape && styles.overlayLandscape]} pointerEvents="box-none">
+        <View style={[styles.overlay, styles.overlayReady, landscape && styles.overlayLandscape]} pointerEvents="box-none">
           {isUpdatePending && (
             <Pressable style={styles.updateBanner} onPress={() => Updates.reloadAsync().catch(() => {})}>
               <Text style={styles.updateText}>✨ New version ready · Tap to restart</Text>
@@ -946,7 +1050,25 @@ export default function App() {
             <View style={styles.panelColumn}>
             <Text style={styles.title}>Fire Flap</Text>
             <Text style={styles.hint}>Don&apos;t touch the fire.</Text>
-            <Text style={styles.best}>Grab 🪙 and skim the flames for bonus points</Text>
+            <View style={styles.characters}>
+              <CharacterButton label="Eagle" selected={character === 'eagle'} onPress={() => onCharacterPress('eagle')}>
+                <EagleSprite size={22} frame={0} still />
+              </CharacterButton>
+              <CharacterButton label="Face" selected={character === 'face'} onPress={() => onCharacterPress('face')}>
+                <Image source={FACE_IMAGE} style={styles.characterThumb} />
+              </CharacterButton>
+              <CharacterButton
+                label={character === 'photo' ? 'Change' : 'My photo'}
+                selected={character === 'photo'}
+                onPress={() => onCharacterPress('photo')}
+              >
+                {photo ? (
+                  <Image source={{ uri: new File(Paths.document, photo).uri }} style={styles.characterThumb} />
+                ) : (
+                  <Text style={styles.characterIcon}>📷</Text>
+                )}
+              </CharacterButton>
+            </View>
             <Text style={styles.chooseTitle}>How do you want to fly?</Text>
             <View style={styles.choices}>
               <Pressable style={styles.choice} onPress={() => startGame('tap')}>
@@ -977,6 +1099,7 @@ export default function App() {
                 hitSlop={8}
                 accessibilityRole="switch"
                 accessibilityState={{ checked: catchOn }}
+                accessibilityHint={catchOn ? 'Your crash yell becomes the game-over sound' : 'Game-over sound stays faaah'}
               >
                 <Text style={styles.catchToggleText}>🎙️ Catchphrase: {catchOn ? 'ON' : 'OFF'}</Text>
               </Pressable>
@@ -986,23 +1109,11 @@ export default function App() {
                 </Pressable>
               )}
             </View>
-            <Text style={styles.catchHint}>
-              {catchOn
-                ? 'Your crash yell in voice games becomes the game-over sound'
-                : 'Game-over sound stays "faaah"'}
-            </Text>
             </View>
           {stats.games > 0 && (
             <View style={[styles.records, landscape && styles.recordsSide]}>
-              <Text style={styles.recordsTitle}>Your records</Text>
               <Text style={styles.recordsLine}>
-                Best score {stats.best} · Highest level {stats.bestLevel}
-              </Text>
-              <Text style={styles.recordsLine}>
-                Last game: score {stats.lastScore}, level {stats.lastLevel}
-              </Text>
-              <Text style={styles.recordsLine}>
-                🪙 {stats.totalCoins} collected · {stats.games} {stats.games === 1 ? 'game' : 'games'} played
+                🏆 Best {stats.best} · Level {stats.bestLevel} · 🪙 {stats.totalCoins}
               </Text>
             </View>
           )}
@@ -1047,6 +1158,47 @@ export default function App() {
         </View>
       )}
     </Pressable>
+  );
+}
+
+function CharacterButton({
+  label,
+  selected,
+  onPress,
+  children,
+}: {
+  label: string;
+  selected: boolean;
+  onPress: () => void;
+  children: React.ReactNode;
+}) {
+  return (
+    <Pressable
+      style={[styles.character, selected && styles.characterOn]}
+      onPress={onPress}
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityState={{ selected }}
+    >
+      {children}
+      <Text style={styles.characterLabel}>{label}</Text>
+    </Pressable>
+  );
+}
+
+// The burning eagle, centred on the player's hitbox. `still` shows one frame in place (for the picker).
+function EagleSprite({ size, frame, still = false }: { size: number; frame: number; still?: boolean }) {
+  const w = size * EAGLE_SCALE;
+  const h = w / EAGLE_ASPECT;
+  return (
+    <View
+      style={[
+        { width: w, height: h, overflow: 'hidden' },
+        !still && { position: 'absolute', left: size / 2 - EAGLE_BODY.x * w, top: size / 2 - EAGLE_BODY.y * h },
+      ]}
+    >
+      <Image source={EAGLE_SHEET} style={{ width: w, height: h * EAGLE_FRAMES, transform: [{ translateY: -frame * h }] }} />
+    </View>
   );
 }
 
@@ -1178,7 +1330,7 @@ function ParallaxStrip({
   width: number;
   offset: number;
 }) {
-  const shift = offset % tileW;
+  const shift = ((offset % tileW) + tileW) % tileW; // also right for offsets that run backwards
   return (
     <>
       {Array.from({ length: Math.ceil(width / tileW) + 1 }).map((_, i) => (
@@ -1194,19 +1346,6 @@ function ParallaxStrip({
   );
 }
 
-function CartoonBird({ flap }: { flap: boolean }) {
-  return (
-    <View style={styles.bird}>
-      <View style={[styles.wing, flap ? styles.wingUp : styles.wingDown]} />
-      <View style={styles.eye}>
-        <View style={styles.pupil} />
-      </View>
-      <View style={styles.beak} />
-    </View>
-  );
-}
-
-// The ring buffer's audio, oldest first.
 function readRing(ring: Float32Array | null, pos: number, filled: number): Float32Array {
   if (!ring || filled === 0) return new Float32Array(0);
   const n = Math.min(filled, ring.length);
@@ -1359,51 +1498,6 @@ const styles = StyleSheet.create({
     borderWidth: 2,
     borderColor: '#fff',
   },
-  bird: {
-    width: PLAYER_SIZE,
-    height: PLAYER_SIZE,
-    borderRadius: PLAYER_SIZE / 2,
-    backgroundColor: '#ffd23f',
-    borderWidth: 2,
-    borderColor: '#7a4b00',
-  },
-  wing: {
-    position: 'absolute',
-    left: 4,
-    width: 20,
-    height: 13,
-    borderRadius: 7,
-    backgroundColor: '#ffefa0',
-    borderWidth: 2,
-    borderColor: '#7a4b00',
-  },
-  wingUp: { top: 8, transform: [{ rotate: '-25deg' }] },
-  wingDown: { top: 22, transform: [{ rotate: '20deg' }] },
-  eye: {
-    position: 'absolute',
-    right: 7,
-    top: 8,
-    width: 14,
-    height: 14,
-    borderRadius: 7,
-    backgroundColor: '#fff',
-    borderWidth: 1.5,
-    borderColor: '#7a4b00',
-  },
-  pupil: { position: 'absolute', right: 2, top: 3, width: 5, height: 5, borderRadius: 3, backgroundColor: '#000' },
-  beak: {
-    position: 'absolute',
-    right: -8,
-    top: 22,
-    width: 16,
-    height: 9,
-    borderRadius: 4,
-    backgroundColor: '#ff7a1a',
-    borderWidth: 1.5,
-    borderColor: '#7a4b00',
-  },
-
-
   score: {
     position: 'absolute',
     top: 70,
@@ -1463,6 +1557,7 @@ const styles = StyleSheet.create({
   title: { color: '#ffd23f', fontSize: 46, fontWeight: '900', textShadowColor: '#000', textShadowRadius: 8 },
   hint: { color: '#fff', fontSize: 18, marginTop: 10 },
   best: { color: '#ffb27a', fontSize: 16, marginTop: 8 },
+  overlayReady: { paddingTop: 130 }, // no score on the start screen, so the taller panel can sit higher
   overlayLandscape: { paddingTop: 0, justifyContent: 'center', paddingBottom: 20 },
   overlayCentered: { paddingTop: 0, justifyContent: 'center' },
   panelRow: { flexDirection: 'row', alignItems: 'center', paddingVertical: 12 },
@@ -1475,7 +1570,7 @@ const styles = StyleSheet.create({
     borderRadius: 20,
     backgroundColor: 'rgba(12,4,6,0.62)',
   },
-  chooseTitle: { color: '#fff', fontSize: 16, fontWeight: '700', marginTop: 18 },
+  chooseTitle: { color: '#fff', fontSize: 16, fontWeight: '700', marginTop: 16 },
   choices: { flexDirection: 'row', marginTop: 10 },
   choice: {
     width: 104,
@@ -1499,7 +1594,23 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(255,120,40,0.85)',
   },
   updateText: { color: '#fff', fontSize: 14, fontWeight: '800' },
-  catchRow: { flexDirection: 'row', alignItems: 'center', marginTop: 12 },
+  characters: { flexDirection: 'row', marginTop: 12 },
+  character: {
+    width: 68,
+    height: 54,
+    marginHorizontal: 4,
+    borderRadius: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: 'rgba(0,0,0,0.35)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,160,80,0.35)',
+  },
+  characterOn: { backgroundColor: 'rgba(255,120,40,0.3)', borderColor: '#ffd23f', borderWidth: 2 },
+  characterThumb: { width: 26, height: 26, borderRadius: 13, borderWidth: 1.5, borderColor: '#fff' },
+  characterIcon: { fontSize: 21 },
+  characterLabel: { color: '#ffe2c9', fontSize: 11, fontWeight: '700', marginTop: 2 },
+  catchRow: { flexDirection: 'row', alignItems: 'center', marginTop: 14 },
   catchToggle: {
     paddingVertical: 6,
     paddingHorizontal: 12,
@@ -1511,7 +1622,6 @@ const styles = StyleSheet.create({
   },
   catchToggleOn: { backgroundColor: 'rgba(255,120,40,0.35)', borderColor: '#ff9a3c' },
   catchToggleText: { color: '#ffe2c9', fontSize: 13, fontWeight: '700' },
-  catchHint: { color: '#ffe2c9', fontSize: 11.5, marginTop: 5, opacity: 0.8, textAlign: 'center', maxWidth: 320 },
   forgetLink: { color: '#ff9a3c', fontSize: 13, fontWeight: '700', textDecorationLine: 'underline' },
   muteButton: {
     position: 'absolute',
@@ -1531,15 +1641,14 @@ const styles = StyleSheet.create({
   micTrack: { width: 90, height: 8, borderRadius: 4, backgroundColor: 'rgba(0,0,0,0.5)', overflow: 'hidden' },
   micFill: { height: 8, borderRadius: 4, backgroundColor: '#ffd23f' },
   records: {
-    marginTop: 22,
-    paddingVertical: 12,
-    paddingHorizontal: 18,
+    marginTop: 12,
+    paddingVertical: 7,
+    paddingHorizontal: 14,
     borderRadius: 14,
     backgroundColor: 'rgba(0,0,0,0.45)',
     borderWidth: 1,
     borderColor: 'rgba(255,160,80,0.35)',
     alignItems: 'center',
   },
-  recordsTitle: { color: '#ffd23f', fontSize: 15, fontWeight: '800', marginBottom: 4 },
-  recordsLine: { color: '#ffe2c9', fontSize: 14, marginTop: 2 },
+  recordsLine: { color: '#ffe2c9', fontSize: 13, fontWeight: '700' },
 });

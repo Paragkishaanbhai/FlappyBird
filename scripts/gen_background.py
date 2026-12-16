@@ -145,18 +145,75 @@ col = lerp((12, 5, 6), (30, 12, 12), tex)
 col = lerp(col, (255, 90, 30), rim * 0.85)
 save(col, inside.astype(float), 'rocks')
 
-# 5. Ground: crusted rock over a lava sea; tiles horizontally.
-W, H = 300 * S, 70 * S
+# 5. Ground: a molten lava sea with dark cooling crust plates drifting on it; tiles horizontally.
+#    TOP extra pixels above the 70pt lava hold its rolling, bubbling surface (transparent above it).
+W, H, TOP = 300 * S, 70 * S, 24 * S
 yy, xx = np.mgrid[0:H, 0:W]
 v = yy / (H - 1)
-cells = fbm2d(H, W, 5, 24, 5)
-veins = 1 - np.abs(fbm2d(H, W, 4, 18, 5) - 0.5) * 2
-crust = lerp((40, 14, 10), (75, 30, 18), cells)
-hot = np.clip((veins - 0.82) / 0.18, 0, 1)
-col = lerp(crust, (255, 100, 20), hot)
-col = lerp(col, (255, 220, 120), np.clip(hot * 2 - 1, 0, 1))
-surface = np.clip(1 - v / 0.12, 0, 1)  # glowing lava surface along the top edge
-col = lerp(col, (255, 150, 40), surface)
-col = lerp(col, (255, 235, 160), np.clip(surface * 2 - 1, 0, 1))
-save(col, np.ones((H, W)), 'ground')
+u = xx / W
+# churning flow: long horizontal streaks, bent by a slower swirl (integer waves so it still tiles)
+swirl = fbm2d(H, W, 3, 6, 4)
+flow = fbm2d(H, W, 5, 14, 5)
+heat = 0.55 * flow + 0.45 * (0.5 + 0.5 * np.sin(2 * np.pi * (4 * u + 0.35 * v) + swirl * 7))
+heat = np.clip((heat - 0.2) / 0.62, 0, 1)
+col = lerp((130, 18, 4), (225, 55, 8), heat / 0.45)
+col = np.where((heat > 0.45)[..., None], lerp((225, 55, 8), (255, 140, 20), (heat - 0.45) / 0.3), col)
+col = np.where((heat > 0.75)[..., None], lerp((255, 140, 20), (255, 235, 140), (heat - 0.75) / 0.25), col)
+# crust plates: dark, cracked, with a hot glowing rim where they meet the lava
+plates = fbm2d(H, W, 3, 11, 5)
+plate = np.clip((plates - 0.68) / 0.04, 0, 1)
+rim = np.clip(1 - np.abs(plates - 0.68) / 0.025, 0, 1)
+cracks = 1 - np.abs(fbm2d(H, W, 6, 30, 4) - 0.5) * 2
+crust = lerp((38, 12, 8), (70, 24, 14), fbm2d(H, W, 8, 40, 3))
+crust = lerp(crust, (255, 90, 15), np.clip((cracks - 0.9) / 0.1, 0, 1) * 0.9)
+col = lerp(col, crust, plate)
+col = lerp(col, (255, 180, 60), rim * 0.9)
+col = col * (1 - 0.25 * np.clip((v - 0.5) / 0.5, 0, 1))[..., None]
+
+
+def lava_edge(seed_phase, waves, bubbles):
+    """Top edge of a rolling lava surface (px from the image top, within TOP), with bubble domes; tiles."""
+    x = np.arange(W)
+    u = x / W
+    # sharp, surging crests rather than gentle swells
+    surge = (0.5 + 0.5 * np.sin(2 * np.pi * (waves * u + seed_phase))) ** 3
+    chop = (0.5 + 0.5 * np.sin(2 * np.pi * ((waves * 3 + 2) * u + seed_phase * 2))) ** 2
+    edge = 0.15 + 0.55 * surge + 0.2 * chop + (fbm1d(W, 14, 4) - 0.5) * 0.4
+    top = TOP * 0.08 + (1 - np.clip(edge, 0, 1)) * TOP * 0.85
+    for _ in range(bubbles):  # domes where bubbles are about to burst
+        cx, r = rng.random() * W, (4 + rng.random() * 6) * S
+        dx = (x - cx + W / 2) % W - W / 2
+        dome = top.mean() + 3 * S - np.sqrt(np.clip(r * r - dx * dx, 0, None))
+        top = np.where(np.abs(dx) < r, np.minimum(top, np.maximum(dome, 1.5 * S)), top)
+    return top
+
+
+# put the lava under the surface band, and cut its top along the rolling edge
+full = np.zeros((H + TOP, W, 3))
+full[TOP:] = col
+full[:TOP] = col[:TOP][::-1]  # mirrored, so domes and crests above the line keep the lava's texture
+top = lava_edge(0.1, 3, 10)
+yy2 = np.mgrid[0:H + TOP, 0:W][0]
+d = yy2 - top[None, :]  # px below the surface
+surface = np.clip(1 - d / (8 * S), 0, 1) * (d >= 0)
+full = lerp(full, (255, 200, 90), surface)
+full = lerp(full, (255, 245, 190), np.clip(surface * 2 - 1, 0, 1))
+save(full, np.clip(d / (1.2 * S) + 0.5, 0, 1), 'ground')
+
+# 5b. Back wave: a darker rolling crest behind the surface, scrolled the other way so the lava churns.
+top = lava_edge(0.6, 4, 6) - 4 * S
+wave = lerp((200, 50, 10), (255, 120, 30), np.clip(1 - (yy2 - top[None, :]) / (10 * S), 0, 1))
+save(wave, np.clip((yy2 - top[None, :]) / (1.2 * S) + 0.5, 0, 1) * (yy2 < TOP + 6 * S), 'lava-wave')
+
+
+# 6. Lava glow: bright molten streaks drawn over the ground, scrolled at another speed and pulsed,
+#    so the lava looks like it's flowing; tiles horizontally.
+streaks = 1 - np.abs(fbm2d(H, W, 6, 8, 5) - 0.5) * 2
+glow = np.clip((streaks - 0.7) / 0.3, 0, 1) ** 2
+# soften into wide molten ribbons; blur a 3-wide copy so the edges still tile
+wide = Image.fromarray((np.tile(glow, 3) * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(5 * S))
+glow = np.asarray(wide, float)[:, W:2 * W] / 255
+glow = np.clip(glow / max(glow.max(), 1e-6), 0, 1)
+fade = np.clip(np.mgrid[0:H, 0:W][0] / (12 * S), 0, 1)  # no hard edge where it starts under the surface
+save(lerp((255, 150, 30), (255, 240, 170), glow), glow * 0.85 * fade, 'lava-glow')
 print('background done')

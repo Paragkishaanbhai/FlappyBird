@@ -36,6 +36,13 @@
         {
           "microphonePermission": "Fire Flap uses the microphone so you can shout to make the bird fly."
         }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Fire Flap uses a photo you pick so you can play as it.",
+          "cameraPermission": false
+        }
       ]
     ],
     "runtimeVersion": {
