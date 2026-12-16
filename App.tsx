@@ -158,6 +158,7 @@ export default function App() {
   const { width, height } = useWindowDimensions();
   const playH = height - GROUND;
   const playerX = width * 0.28;
+  const startY = playH * 0.68; // below the start-screen panel
 
   const gameOverSound = useAudioPlayer(GAME_OVER_SOUND);
   const flapSound = useAudioPlayer(FLAP_SOUND);
@@ -178,7 +179,7 @@ export default function App() {
   const [coins, setCoins] = useState(0);
   // A copy of the game state taken each frame; the screen is drawn from this.
   const [view, setView] = useState<Snapshot>({
-    y: playH / 2,
+    y: startY,
     vy: 0,
     pillars: [],
     sparks: [],
@@ -190,7 +191,7 @@ export default function App() {
     scroll: 0,
   });
 
-  const y = useRef(playH / 2);
+  const y = useRef(startY);
   const vy = useRef(0);
   const pillars = useRef<Pillar[]>([]);
   const sparks = useRef<Spark[]>([]);
@@ -255,7 +256,7 @@ export default function App() {
   };
 
   const reset = () => {
-    y.current = playH / 2;
+    y.current = startY;
     vy.current = 0;
     scoreRef.current = 0;
     coinsRef.current = 0;
@@ -404,7 +405,7 @@ export default function App() {
         }
       } else if (phaseRef.current === 'ready') {
         // Gentle hover on the start screen.
-        y.current = playH / 2 + Math.sin(t * 3) * 10;
+        y.current = startY + Math.sin(t * 3) * 10;
       } else if (y.current < playH - PLAYER_SIZE) {
         // Fall to the ground after crashing.
         vy.current += GRAVITY * dt;
@@ -589,9 +590,10 @@ export default function App() {
 
       {phase === 'ready' && (
         <View style={styles.overlay} pointerEvents="none">
-          <Text style={styles.title}>Fire Flap</Text>
-          <Text style={styles.hint}>Tap to fly. Don&apos;t touch the fire.</Text>
-          <Text style={styles.best}>Grab 🪙 and skim the flames for bonus points</Text>
+          <View style={styles.panel}>
+            <Text style={styles.title}>Fire Flap</Text>
+            <Text style={styles.hint}>Tap to fly. Don&apos;t touch the fire.</Text>
+            <Text style={styles.best}>Grab 🪙 and skim the flames for bonus points</Text>
           {stats.games > 0 && (
             <View style={styles.records}>
               <Text style={styles.recordsTitle}>Your records</Text>
@@ -606,16 +608,19 @@ export default function App() {
               </Text>
             </View>
           )}
+          </View>
         </View>
       )}
       {phase === 'over' && (
         <View style={styles.overlay} pointerEvents="none">
-          <Text style={styles.title}>Game over</Text>
-          <Text style={styles.hint}>
-            Score {score} · Level {levelFor(score)} · 🪙 {coins}
-          </Text>
-          <Text style={styles.best}>{newBest ? '🏆 New best!' : `Best ${best}`}</Text>
-          <Text style={styles.best}>Tap to try again</Text>
+          <View style={styles.panel}>
+            <Text style={styles.title}>Game over</Text>
+            <Text style={styles.hint}>
+              Score {score} · Level {levelFor(score)} · 🪙 {coins}
+            </Text>
+            <Text style={styles.best}>{newBest ? '🏆 New best!' : `Best ${best}`}</Text>
+            <Text style={styles.best}>Tap to try again</Text>
+          </View>
         </View>
       )}
     </Pressable>
@@ -883,6 +888,13 @@ const styles = StyleSheet.create({
   title: { color: '#ffd23f', fontSize: 46, fontWeight: '900', textShadowColor: '#000', textShadowRadius: 8 },
   hint: { color: '#fff', fontSize: 18, marginTop: 10 },
   best: { color: '#ffb27a', fontSize: 16, marginTop: 8 },
+  panel: {
+    alignItems: 'center',
+    paddingVertical: 18,
+    paddingHorizontal: 22,
+    borderRadius: 20,
+    backgroundColor: 'rgba(12,4,6,0.62)',
+  },
   records: {
     marginTop: 22,
     paddingVertical: 12,
