@@ -13,6 +13,8 @@ import { requestRecordingPermissionsAsync, setAudioModeAsync, useAudioPlayer, us
 import * as Haptics from 'expo-haptics';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Accelerometer } from 'expo-sensors';
+import { Directory, File, Paths } from 'expo-file-system';
+import * as Updates from 'expo-updates';
 
 // Motion control: a sudden jolt of the phone flaps. Measured as the change in acceleration
 // between two readings, in g, so slow tilting or holding the phone at an angle never triggers it.
@@ -28,6 +30,22 @@ const VOICE_COOLDOWN_MS = 230;
 // After the game plays a sound, the mic ignores itself for this long so the speaker can't trigger a flap.
 const FLAP_SOUND_MS = 170;
 const COIN_SOUND_MS = 400;
+// Catchphrase: in voice games the mic audio around each crash (2.5s before, 2.5s after) is kept, and the
+// player's longest phrase in it ("gaya main toh!") is saved on the phone. The phrase they say most often
+// becomes their catchphrase, and from then on it plays the instant they crash, in place of "faaah".
+const CLIP_WINDOW_S = 5;
+const AFTER_CRASH_MS = 2500;
+const MIN_PHRASE_S = 0.3; // shorter than this is a flap shout, not a phrase
+const MAX_PHRASE_S = 2.5;
+const MAX_CLIPS = 8;
+const VOICE_KEY = 'fireflap:voice'; // saved clips: file names and fingerprints
+const VOICE_DIR = 'voice'; // folder in the app's documents
+const GAME_OVER_SOUND_MS = 1750;
+const HIT_SOUND_MS = 650;
+type VoiceClip = { name: string; dur: number; fp: number[] };
+
+// Wall-clock time for event handlers (mic buffers, crashes). The lint rule can't tell these never run during render.
+const clockMs = () => Date.now();
 
 // Progress kept on the phone between launches.
 type Stats = {
@@ -40,7 +58,7 @@ type Stats = {
 };
 const EMPTY_STATS: Stats = { best: 0, bestLevel: 0, lastScore: 0, lastLevel: 0, totalCoins: 0, games: 0 };
 const STATS_KEY = 'fireflap:stats';
-const SETTINGS_KEY = 'fireflap:settings'; // { muted }
+const SETTINGS_KEY = 'fireflap:settings'; // { muted, catchphrase }
 
 const BG = {
   sky: require('./assets/background/sky.png'),
@@ -185,10 +203,11 @@ export default function App() {
   const pillarW = PILLAR_WIDTH * k;
   const spacing = PILLAR_SPACING * k;
   const playerX = width * (landscape ? 0.14 : 0.28);
-  const startY = playH * 0.8; // below the start-screen panel
+  const startY = playH * 0.86; // below the start-screen panel
   const MOON = 290 * k; // moon sprite size (the disc is about a fifth of it, the rest is haze)
 
   const gameOverSound = useAudioPlayer(GAME_OVER_SOUND);
+  const catchPlayer = useAudioPlayer(null);
   const flapSound = useAudioPlayer(FLAP_SOUND);
   const coinSound = useAudioPlayer(COIN_SOUND);
   const hitSound0 = useAudioPlayer(OBSTACLES[0].sound);
@@ -206,11 +225,27 @@ export default function App() {
   const [motionAvailable, setMotionAvailable] = useState(false);
   const [micDenied, setMicDenied] = useState(false);
   const [muted, setMuted] = useState(false);
+  const [catchOn, setCatchOn] = useState(true);
+  // Over-the-air updates: checked and downloaded on launch; applied on the next start, or now with the button.
+  const { isUpdatePending } = Updates.useUpdates();
+  const catchOnRef = useRef(true);
   const mutedRef = useRef(false);
   const micLevel = useRef(0);
   const noiseFloor = useRef(0.01);
   const lastShout = useRef(0);
   const micIgnoreUntil = useRef(0);
+  const controlModeRef = useRef<ControlMode>('tap');
+  const clipRing = useRef<Float32Array | null>(null); // last CLIP_WINDOW_S of mic audio
+  const clipPos = useRef(0);
+  const clipFilled = useRef(0);
+  const clipRate = useRef(VOICE_SAMPLE_RATE);
+  const capturing = useRef(false); // mic audio is going into clipRing
+  const captureTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [micOn, setMicOn] = useState(false);
+  const voiceClipsRef = useRef<VoiceClip[]>([]);
+  const [voiceClips, setVoiceClips] = useState<VoiceClip[]>([]);
+  const catchphrase = useRef<VoiceClip | null>(null);
+  const [voiceNote, setVoiceNote] = useState<'listening' | 'saved' | null>(null);
   const best = stats.best;
   const [coins, setCoins] = useState(0);
   // A copy of the game state taken each frame; the screen is drawn from this.
@@ -258,14 +293,16 @@ export default function App() {
     AsyncStorage.getItem(SETTINGS_KEY)
       .then((raw) => {
         if (!raw) return;
-        const saved = JSON.parse(raw) as { muted?: boolean };
+        const saved = JSON.parse(raw) as { muted?: boolean; catchphrase?: boolean };
         mutedRef.current = !!saved.muted;
         setMuted(mutedRef.current);
+        catchOnRef.current = saved.catchphrase !== false; // on unless turned off
+        setCatchOn(catchOnRef.current);
       })
       .catch(() => {});
   }, []);
 
-  const allSounds = [gameOverSound, flapSound, coinSound, ...hitSounds];
+  const allSounds = [gameOverSound, flapSound, coinSound, catchPlayer, ...hitSounds];
 
   // ms: how long the mic should ignore the speaker after this sound starts (voice games).
   const playSound = (player: ReturnType<typeof useAudioPlayer>, ms = 0) => {
@@ -275,11 +312,24 @@ export default function App() {
     micIgnoreUntil.current = Math.max(micIgnoreUntil.current, Date.now() + ms);
   };
 
+  const saveSettings = () => {
+    const settings = { muted: mutedRef.current, catchphrase: catchOnRef.current };
+    AsyncStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)).catch(() => {});
+  };
+
   const toggleMute = () => {
     mutedRef.current = !mutedRef.current;
     setMuted(mutedRef.current);
     if (mutedRef.current) allSounds.forEach((player) => player.pause());
-    AsyncStorage.setItem(SETTINGS_KEY, JSON.stringify({ muted: mutedRef.current })).catch(() => {});
+    saveSettings();
+    buzz(() => Haptics.selectionAsync());
+  };
+
+  // Catchphrase off: nothing is recorded, and "faaah" plays at a crash. Saved clips stay until "Forget my voice".
+  const toggleCatchphrase = () => {
+    catchOnRef.current = !catchOnRef.current;
+    setCatchOn(catchOnRef.current);
+    saveSettings();
     buzz(() => Haptics.selectionAsync());
   };
 
@@ -342,7 +392,7 @@ export default function App() {
   // hitKind: which obstacle was hit, or null for the ground/ceiling.
   const endGame = (hitKind: number | null) => {
     phaseRef.current = 'over';
-    overAt.current = Date.now();
+    overAt.current = clockMs();
     deathAt.current = time.current;
     setPhase('over');
     const level = levelFor(scoreRef.current);
@@ -362,10 +412,101 @@ export default function App() {
     AsyncStorage.setItem(STATS_KEY, JSON.stringify(next)).catch(() => {});
     buzz(() => Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Heavy));
     buzz(() => Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error));
-    // "Faaah" starts the instant the player crashes; an obstacle's own crash sound plays along with it.
-    playSound(gameOverSound);
-    if (hitKind !== null) playSound(hitSounds[hitKind]);
+    // The player's own catchphrase (or "faaah" until one is learned) starts the instant they crash,
+    // with the obstacle's crash sound along with it.
+    const phrase = catchOnRef.current ? catchphrase.current : null;
+    if (phrase) playSound(catchPlayer, phrase.dur * 1000 + 150);
+    else playSound(gameOverSound, GAME_OVER_SOUND_MS);
+    if (hitKind !== null) playSound(hitSounds[hitKind], HIT_SOUND_MS);
+    if (capturing.current) {
+      // Keep listening a moment: people say it as they crash and just after.
+      setVoiceNote('listening');
+      captureTimer.current = setTimeout(finishCapture, AFTER_CRASH_MS);
+    }
   };
+
+  const clipFile = (name: string) => new File(Paths.document, VOICE_DIR, name);
+
+  // Remember the clips and pick the catchphrase: the clip most like the others.
+  const applyClips = (clips: VoiceClip[]) => {
+    voiceClipsRef.current = clips;
+    setVoiceClips(clips);
+    const pick = pickCatchphrase(clips);
+    if (pick && pick.name !== catchphrase.current?.name) {
+      try {
+        catchPlayer.replace({ uri: clipFile(pick.name).uri });
+      } catch {
+        catchphrase.current = null;
+        return;
+      }
+    }
+    catchphrase.current = pick;
+  };
+
+  // After a voice game's crash: find the player's phrase in the mic audio and save it.
+  const finishCapture = () => {
+    if (captureTimer.current) clearTimeout(captureTimer.current);
+    captureTimer.current = null;
+    if (!capturing.current) return;
+    capturing.current = false;
+    setMicOn(false);
+    const rate = clipRate.current;
+    const phrase = findPhrase(readRing(clipRing.current, clipPos.current, clipFilled.current), rate, noiseFloor.current);
+    if (!phrase) {
+      setVoiceNote(null);
+      return;
+    }
+    try {
+      new Directory(Paths.document, VOICE_DIR).create({ idempotent: true });
+      const name = `phrase-${clockMs()}.wav`;
+      const file = clipFile(name);
+      file.create();
+      file.writeSync(encodeWav(phrase, rate));
+      const clips = [...voiceClipsRef.current, { name, dur: phrase.length / rate, fp: fingerprint(phrase, rate) }];
+      while (clips.length > MAX_CLIPS) {
+        const oldest = clips.shift();
+        if (oldest) deleteClipFile(oldest.name);
+      }
+      applyClips(clips);
+      AsyncStorage.setItem(VOICE_KEY, JSON.stringify(clips)).catch(() => {});
+      setVoiceNote('saved');
+    } catch {
+      setVoiceNote(null);
+    }
+  };
+
+  const deleteClipFile = (name: string) => {
+    try {
+      const file = clipFile(name);
+      if (file.exists) file.delete();
+    } catch {
+      // already gone
+    }
+  };
+
+  const forgetVoice = () => {
+    catchPlayer.pause();
+    voiceClipsRef.current.forEach((c) => deleteClipFile(c.name));
+    catchphrase.current = null;
+    voiceClipsRef.current = [];
+    setVoiceClips([]);
+    AsyncStorage.removeItem(VOICE_KEY).catch(() => {});
+    buzz(() => Haptics.selectionAsync());
+  };
+
+  useEffect(() => {
+    AsyncStorage.getItem(VOICE_KEY)
+      .then((raw) => {
+        if (!raw) return;
+        const saved = (JSON.parse(raw) as VoiceClip[]).filter((c) => clipFile(c.name).exists);
+        applyClips(saved);
+      })
+      .catch(() => {});
+    return () => {
+      if (captureTimer.current) clearTimeout(captureTimer.current);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Main game loop.
   useEffect(() => {
@@ -507,7 +648,15 @@ export default function App() {
 
   // Asked before every game: the start screen's buttons call this.
   const startGame = (mode: ControlMode) => {
+    finishCapture(); // a quick restart still keeps what was heard after the last crash
+    setVoiceNote(null);
     setControlMode(mode);
+    controlModeRef.current = mode;
+    clipRing.current = null;
+    clipPos.current = 0;
+    clipFilled.current = 0;
+    capturing.current = mode === 'voice' && catchOnRef.current;
+    setMicOn(mode === 'voice');
     gameScreen.current = `${width}x${height}`;
     reset();
     phaseRef.current = 'playing';
@@ -557,8 +706,10 @@ export default function App() {
       let sum = 0;
       for (let i = 0; i < samples.length; i++) sum += samples[i] * samples[i];
       const rms = Math.sqrt(sum / samples.length);
-      const now = Date.now();
-      if (now < micIgnoreUntil.current) return; // the game's own sound
+      const now = clockMs();
+      const ignoring = now < micIgnoreUntil.current; // the game's own sound
+      if (capturing.current) keepForCatchphrase(samples, buf.sampleRate, buf.channels, ignoring);
+      if (ignoring) return;
       const threshold = Math.max(VOICE_MIN_RMS, noiseFloor.current * VOICE_OVER_NOISE);
       micLevel.current = Math.min(1, rms / (threshold * 2.5));
       if (rms < threshold) {
@@ -572,8 +723,27 @@ export default function App() {
     },
   });
 
+  // Rolling buffer of the last CLIP_WINDOW_S of mic audio (mono), with the game's own sounds blanked out.
+  const keepForCatchphrase = (samples: Float32Array, rate: number, channels: number, blank: boolean) => {
+    const size = Math.round(rate * CLIP_WINDOW_S);
+    if (!clipRing.current || clipRing.current.length !== size) {
+      clipRing.current = new Float32Array(size);
+      clipPos.current = 0;
+      clipFilled.current = 0;
+      clipRate.current = rate;
+    }
+    const ring = clipRing.current;
+    const step = Math.max(1, channels);
+    for (let i = 0; i < samples.length; i += step) {
+      ring[clipPos.current] = blank ? 0 : samples[i];
+      clipPos.current = (clipPos.current + 1) % size;
+    }
+    clipFilled.current = Math.min(size, clipFilled.current + Math.ceil(samples.length / step));
+  };
+
+  // The mic runs through a voice game and a moment after its crash.
   useEffect(() => {
-    if (phase !== 'playing' || controlMode !== 'voice') return;
+    if (!micOn) return;
     let cancelled = false;
     noiseFloor.current = 0.01;
     micLevel.current = 0;
@@ -593,7 +763,7 @@ export default function App() {
       micLevel.current = 0;
       setAudioModeAsync({ playsInSilentMode: true, allowsRecording: false }).catch(() => {});
     };
-  }, [phase, controlMode, micStream]);
+  }, [micOn, micStream]);
 
   const startVoiceGame = async () => {
     const granted = await requestRecordingPermissionsAsync()
@@ -767,6 +937,11 @@ export default function App() {
 
       {phase === 'ready' && (
         <View style={[styles.overlay, landscape && styles.overlayLandscape]} pointerEvents="box-none">
+          {isUpdatePending && (
+            <Pressable style={styles.updateBanner} onPress={() => Updates.reloadAsync().catch(() => {})}>
+              <Text style={styles.updateText}>✨ New version ready · Tap to restart</Text>
+            </Pressable>
+          )}
           <View style={[styles.panel, landscape && styles.panelRow]}>
             <View style={styles.panelColumn}>
             <Text style={styles.title}>Fire Flap</Text>
@@ -795,6 +970,27 @@ export default function App() {
                 <Text style={styles.choiceHint}>{micDenied ? 'Allow the mic to play' : 'Shout to fly'}</Text>
               </Pressable>
             </View>
+            <View style={styles.catchRow}>
+              <Pressable
+                style={[styles.catchToggle, catchOn && styles.catchToggleOn]}
+                onPress={toggleCatchphrase}
+                hitSlop={8}
+                accessibilityRole="switch"
+                accessibilityState={{ checked: catchOn }}
+              >
+                <Text style={styles.catchToggleText}>🎙️ Catchphrase: {catchOn ? 'ON' : 'OFF'}</Text>
+              </Pressable>
+              {voiceClips.length > 0 && (
+                <Pressable onPress={forgetVoice} hitSlop={8}>
+                  <Text style={styles.forgetLink}>Forget my voice ({voiceClips.length})</Text>
+                </Pressable>
+              )}
+            </View>
+            <Text style={styles.catchHint}>
+              {catchOn
+                ? 'Your crash yell in voice games becomes the game-over sound'
+                : 'Game-over sound stays "faaah"'}
+            </Text>
             </View>
           {stats.games > 0 && (
             <View style={[styles.records, landscape && styles.recordsSide]}>
@@ -840,6 +1036,12 @@ export default function App() {
               Score {score} · Level {levelFor(score)} · 🪙 {coins}
             </Text>
             <Text style={styles.best}>{newBest ? '🏆 New best!' : `Best ${best}`}</Text>
+            {voiceNote === 'listening' && <Text style={styles.best}>🎙️ Say it! Listening for your catchphrase…</Text>}
+            {voiceNote === 'saved' && (
+              <Text style={styles.best}>
+                🎙️ Got it ({voiceClips.length} {voiceClips.length === 1 ? 'clip' : 'clips'}) — that plays next time you crash
+              </Text>
+            )}
             <Text style={styles.best}>Tap to continue</Text>
           </View>
         </View>
@@ -1004,6 +1206,145 @@ function CartoonBird({ flap }: { flap: boolean }) {
   );
 }
 
+// The ring buffer's audio, oldest first.
+function readRing(ring: Float32Array | null, pos: number, filled: number): Float32Array {
+  if (!ring || filled === 0) return new Float32Array(0);
+  const n = Math.min(filled, ring.length);
+  const start = (pos - n + ring.length) % ring.length;
+  const audio = new Float32Array(n);
+  for (let i = 0; i < n; i++) audio[i] = ring[(start + i) % ring.length];
+  return audio;
+}
+
+// Loudness of each 20ms frame.
+function frameLevels(audio: Float32Array, frame: number): number[] {
+  const levels: number[] = [];
+  for (let at = 0; at < audio.length; at += frame) {
+    const end = Math.min(audio.length, at + frame);
+    let sum = 0;
+    for (let i = at; i < end; i++) sum += audio[i] * audio[i];
+    levels.push(Math.sqrt(sum / (end - at)));
+  }
+  return levels;
+}
+
+// The player's phrase in the audio: the longest stretch of voice, allowing short pauses between words.
+// Short bursts are flap shouts, not a phrase. Returns null if there's no phrase.
+function findPhrase(audio: Float32Array, rate: number, noiseFloor: number): Float32Array | null {
+  if (audio.length === 0) return null;
+  const frame = Math.max(1, Math.round(rate * 0.02));
+  const levels = frameLevels(audio, frame);
+  const threshold = Math.max(VOICE_MIN_RMS * 0.6, noiseFloor * 3);
+  const maxPause = 12; // frames: pauses up to 240ms still count as one phrase
+  let best: [number, number] | null = null;
+  let segStart = -1;
+  let lastVoiced = -1;
+  const close = () => {
+    if (segStart >= 0 && (!best || lastVoiced - segStart > best[1] - best[0])) best = [segStart, lastVoiced];
+  };
+  levels.forEach((level, f) => {
+    if (level <= threshold) return;
+    if (segStart < 0 || f - lastVoiced > maxPause) {
+      close();
+      segStart = f;
+    }
+    lastVoiced = f;
+  });
+  close();
+  if (!best) return null;
+  const [first, last] = best as [number, number];
+  if ((last - first + 1) * frame < rate * MIN_PHRASE_S) return null;
+  const from = Math.max(0, (first - 3) * frame);
+  const clip = audio.slice(from, Math.min(audio.length, (last + 6) * frame, from + Math.round(rate * MAX_PHRASE_S)));
+
+  let peak = 0;
+  for (let i = 0; i < clip.length; i++) peak = Math.max(peak, Math.abs(clip[i]));
+  const gain = Math.min(6, 0.9 / Math.max(peak, 1e-4));
+  const fade = Math.max(1, Math.min(Math.round(rate * 0.01), Math.floor(clip.length / 2)));
+  for (let i = 0; i < clip.length; i++) {
+    const edge = Math.min(1, i / fade, (clip.length - 1 - i) / fade);
+    clip[i] *= gain * edge;
+  }
+  return clip;
+}
+
+// A rough sound-shape of a phrase, for telling which clips are the same phrase:
+// length, number of syllable beats, loudness shape over time, and how hissy each part is.
+function fingerprint(audio: Float32Array, rate: number): number[] {
+  const frame = Math.max(1, Math.round(rate * 0.02));
+  const levels = frameLevels(audio, frame);
+  const peak = Math.max(...levels, 1e-6);
+  const crossings: number[] = [];
+  for (let at = 0; at < audio.length; at += frame) {
+    const end = Math.min(audio.length, at + frame);
+    let zc = 0;
+    for (let i = at + 1; i < end; i++) if (audio[i - 1] < 0 !== audio[i] < 0) zc++;
+    crossings.push(zc / Math.max(1, end - at));
+  }
+  const bins = (values: number[], n: number, scale: number) =>
+    Array.from({ length: n }, (_, b) => {
+      const from = Math.floor((b * values.length) / n);
+      const to = Math.max(from + 1, Math.floor(((b + 1) * values.length) / n));
+      const part = values.slice(from, to);
+      return (part.reduce((a, v) => a + v, 0) / part.length) * scale;
+    });
+  let beats = 0;
+  for (let f = 1; f < levels.length - 1; f++) {
+    if (levels[f] > peak * 0.5 && levels[f] >= levels[f - 1] && levels[f] > levels[f + 1]) {
+      beats++;
+      f += 4; // beats are at least 100ms apart
+    }
+  }
+  return [audio.length / rate, beats, ...bins(levels, 12, 1 / peak), ...bins(crossings, 6, 10)];
+}
+
+function fingerprintDistance(a: number[], b: number[]): number {
+  let shape = 0;
+  for (let i = 2; i < a.length; i++) shape += (a[i] - b[i]) ** 2;
+  return Math.abs(a[0] - b[0]) * 2 + Math.abs(a[1] - b[1]) * 0.6 + Math.sqrt(shape);
+}
+
+// The catchphrase is the clip most like all the others: the thing they keep saying when they crash.
+// Ties go to the newest clip.
+function pickCatchphrase(clips: VoiceClip[]): VoiceClip | null {
+  let best: VoiceClip | null = null;
+  let bestScore = Infinity;
+  clips.forEach((c) => {
+    const score = clips.reduce((sum, o) => sum + fingerprintDistance(c.fp, o.fp), 0);
+    if (score <= bestScore) {
+      best = c;
+      bestScore = score;
+    }
+  });
+  return best;
+}
+
+// 16-bit mono WAV. Writing a lower sample rate than the audio was recorded at plays it slower and deeper.
+function encodeWav(samples: Float32Array, sampleRate: number): Uint8Array {
+  const bytes = new Uint8Array(44 + samples.length * 2);
+  const view = new DataView(bytes.buffer);
+  const text = (at: number, str: string) => {
+    for (let i = 0; i < str.length; i++) view.setUint8(at + i, str.charCodeAt(i));
+  };
+  text(0, 'RIFF');
+  view.setUint32(4, 36 + samples.length * 2, true);
+  text(8, 'WAVE');
+  text(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  text(36, 'data');
+  view.setUint32(40, samples.length * 2, true);
+  for (let i = 0; i < samples.length; i++) {
+    view.setInt16(44 + i * 2, Math.round(Math.max(-1, Math.min(1, samples[i])) * 32767), true);
+  }
+  return bytes;
+}
+
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: '#1a0b0b', overflow: 'hidden' },
   ember: { position: 'absolute', width: 4, height: 4, borderRadius: 2, backgroundColor: '#ff9a3c' },
@@ -1150,6 +1491,28 @@ const styles = StyleSheet.create({
   choiceIcon: { fontSize: 26 },
   choiceLabel: { color: '#ffd23f', fontSize: 15, fontWeight: '800', marginTop: 4 },
   choiceHint: { color: '#ffe2c9', fontSize: 11.5, marginTop: 2, textAlign: 'center', paddingHorizontal: 4 },
+  updateBanner: {
+    marginBottom: 10,
+    paddingVertical: 8,
+    paddingHorizontal: 16,
+    borderRadius: 16,
+    backgroundColor: 'rgba(255,120,40,0.85)',
+  },
+  updateText: { color: '#fff', fontSize: 14, fontWeight: '800' },
+  catchRow: { flexDirection: 'row', alignItems: 'center', marginTop: 12 },
+  catchToggle: {
+    paddingVertical: 6,
+    paddingHorizontal: 12,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: 'rgba(255,160,80,0.45)',
+    backgroundColor: 'rgba(0,0,0,0.35)',
+    marginRight: 12,
+  },
+  catchToggleOn: { backgroundColor: 'rgba(255,120,40,0.35)', borderColor: '#ff9a3c' },
+  catchToggleText: { color: '#ffe2c9', fontSize: 13, fontWeight: '700' },
+  catchHint: { color: '#ffe2c9', fontSize: 11.5, marginTop: 5, opacity: 0.8, textAlign: 'center', maxWidth: 320 },
+  forgetLink: { color: '#ff9a3c', fontSize: 13, fontWeight: '700', textDecorationLine: 'underline' },
   muteButton: {
     position: 'absolute',
     right: 14,

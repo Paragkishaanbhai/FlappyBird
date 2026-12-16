@@ -20,7 +20,11 @@
       "predictiveBackGestureEnabled": false,
       "package": "com.fireflap.app",
       "permissions": [
-        "android.permission.HIGH_SAMPLING_RATE_SENSORS"
+        "android.permission.HIGH_SAMPLING_RATE_SENSORS",
+        "android.permission.RECORD_AUDIO",
+        "android.permission.MODIFY_AUDIO_SETTINGS",
+        "android.permission.FOREGROUND_SERVICE",
+        "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"
       ]
     },
     "web": {
@@ -33,6 +37,21 @@
           "microphonePermission": "Fire Flap uses the microphone so you can shout to make the bird fly."
         }
       ]
-    ]
+    ],
+    "runtimeVersion": {
+      "policy": "appVersion"
+    },
+    "updates": {
+      "requestHeaders": {
+        "expo-channel-name": "production"
+      },
+      "url": "https://u.expo.dev/1646652c-5bfc-45ed-bcdb-dbc3d8ab1233"
+    },
+    "owner": "flappy_bhai",
+    "extra": {
+      "eas": {
+        "projectId": "1646652c-5bfc-45ed-bcdb-dbc3d8ab1233"
+      }
+    }
   }
 }
