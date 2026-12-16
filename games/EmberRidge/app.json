@@ -1,0 +1,28 @@
+{
+  "expo": {
+    "name": "Ember Ridge",
+    "slug": "EmberRidge",
+    "version": "1.0.0",
+    "orientation": "landscape",
+    "icon": "./assets/icon.png",
+    "backgroundColor": "#1b0f26",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.emberridge.app"
+    },
+    "android": {
+      "package": "com.emberridge.app",
+      "predictiveBackGestureEnabled": false,
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "backgroundColor": "#2a1145"
+      }
+    },
+    "web": {
+      "favicon": "./assets/icon.png"
+    },
+    "plugins": [
+      "expo-asset"
+    ]
+  }
+}
