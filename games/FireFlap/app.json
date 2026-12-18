@@ -2,13 +2,19 @@
   "expo": {
     "name": "Fire Flap",
     "slug": "FireFlap",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "orientation": "default",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "light",
     "ios": {
       "supportsTablet": true,
-      "bundleIdentifier": "com.fireflap.app"
+      "bundleIdentifier": "com.fireflap.app",
+      "infoPlist": {
+        "NSLocalNetworkUsageDescription": "Fire Flap finds and joins games on your Wi-Fi so you can race friends nearby.",
+        "NSBonjourServices": [
+          "_fireflap._udp"
+        ]
+      }
     },
     "android": {
       "adaptiveIcon": {
