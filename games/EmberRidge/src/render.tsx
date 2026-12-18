@@ -3,7 +3,7 @@
 // only sprites are rebuilt each frame.
 import { memo, type ReactNode } from 'react';
 import { Platform, StyleSheet, Text, View } from 'react-native';
-import { BX, C, GROUND, GY, H, PLATS, WEAPONS, type Enemy, type Game, type Player } from './game';
+import { BX, C, GROUND, GY, H, PLATS, SCOUT_COLORS, WEAPONS, type Enemy, type Game, type Player } from './game';
 
 const MONO = Platform.select({ ios: 'Menlo', android: 'monospace', default: 'monospace' });
 
@@ -110,14 +110,15 @@ const Terrain = memo(function Terrain() {
 });
 
 // ---------- sprites ----------
-function PlayerSprite({ p, fr }: { p: Player; fr: number }) {
-  if (p.dead || (p.inv > 0 && (fr >> 2) % 2)) return null;
+// `col`: the helmet colour that tells co-op scouts apart.
+function PlayerSprite({ p, fr, col }: { p: Player; fr: number; col: string }) {
+  if (p.dead || p.out || p.left || (p.inv > 0 && (fr >> 2) % 2)) return null;
   const flap = (fr >> 3) % 2;
   if (p.roll)
     return (
       <Anchor x={p.x} y={p.y - 11} sx={p.face} rot={fr * 0.4}>
         <B x={-6} y={-6} w={12} h={12} c={C.sand} />
-        <B x={-6} y={-6} w={6} h={6} c={C.teal} />
+        <B x={-6} y={-6} w={6} h={6} c={col} />
         <B x={0} y={0} w={6} h={6} c={C.coral} />
         <B x={-2} y={-2} w={4} h={4} c="#2a2433" />
       </Anchor>
@@ -128,7 +129,7 @@ function PlayerSprite({ p, fr }: { p: Player; fr: number }) {
         <B x={-12} y={-4} w={8} h={3} c="#3a2a4a" />
         <B x={-5} y={-6} w={10} h={5} c={C.sand} />
         <B x={-8} y={-8 + flap} w={4} h={2} c={C.coral} />
-        <B x={5} y={-8} w={6} h={6} c={C.teal} />
+        <B x={5} y={-8} w={6} h={6} c={col} />
         <B x={9} y={-7} w={2} h={2} c="#0f2a2a" />
         <B x={8} y={-4} w={11} h={2} c="#2a2433" />
       </Anchor>
@@ -153,7 +154,7 @@ function PlayerSprite({ p, fr }: { p: Player; fr: number }) {
       <B x={-4} y={-17} w={8} h={9} c={C.sand} />
       <B x={-4} y={-10} w={8} h={2} c="#7a4a3a" />
       <B x={-8 + flap} y={-17} w={4} h={2} c={C.coral} />
-      <B x={-3} y={-24} w={7} h={7} c={C.teal} />
+      <B x={-3} y={-24} w={7} h={7} c={col} />
       <B x={1} y={-22} w={3} h={2} c="#0f2a2a" />
       <Barrel x={0} y={-14.5} ang={Math.atan2(p.ay, Math.abs(p.ax))} len={12} th={3} c="#2a2433" tip="#8a8a99" />
       <B x={-1} y={-16} w={4} h={3} c={C.sand} />
@@ -315,6 +316,9 @@ function Hud({ g }: { g: Game }) {
           <B x={mid - 70} y={16} w={(140 * Math.max(0, b.hp)) / b.max} h={5} c={C.coral} />
         </>
       ) : null}
+      {g.PS.length > 1 && g.mode === 'play' && g.P.out ? (
+        <Label x={mid} y={60} size={9} color={C.muted} align="center" w={vw}>Out of lives · back in when the team earns one</Label>
+      ) : null}
       {g.banner > 0 && g.mode === 'play' ? <Label x={mid} y={96} size={18} color={C.gold} align="center">{`Ridge ${g.loop + 1}`}</Label> : null}
       {g.mode === 'play' && g.paused ? (
         <View style={[styles.veil, { width: vw }]}>
@@ -369,7 +373,19 @@ export function Stage({ g }: { g: Game }) {
           ),
         )}
         {g.en.map((e, i) => <EnemySprite key={`e${i}`} e={e} fr={fr} />)}
-        <PlayerSprite p={g.P} fr={fr} />
+        {g.PS.map((p, i) => (
+          <PlayerSprite key={`p${i}`} p={p} fr={fr} col={SCOUT_COLORS[i % SCOUT_COLORS.length]} />
+        ))}
+        {/* Co-op: everyone else's name over their head */}
+        {g.PS.length > 1
+          ? g.PS.map((p, i) =>
+              i === g.me || p.dead || p.out || p.left ? null : (
+                <Label key={`n${i}`} x={p.x} y={p.y - (p.prone ? 20 : 36)} size={6} color={SCOUT_COLORS[i % SCOUT_COLORS.length]} align="center" w={80}>
+                  {g.names[i] ?? `P${i + 1}`}
+                </Label>
+              ),
+            )
+          : null}
         {g.pb.map((b, i) =>
           b.w === 'L' ? (
             <Barrel key={`b${i}`} x={b.x - b.vx * 2.4} y={b.y} ang={Math.atan2(b.vy, b.vx)} len={20} th={3} c={C.teal} tip="#fff" />

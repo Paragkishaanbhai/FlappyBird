@@ -1,0 +1,9 @@
+{
+  "platforms": ["apple", "android"],
+  "apple": {
+    "modules": ["LanPlayModule"]
+  },
+  "android": {
+    "modules": ["expo.modules.lanplay.LanPlayModule"]
+  }
+}

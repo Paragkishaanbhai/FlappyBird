@@ -2,13 +2,19 @@
   "expo": {
     "name": "Ember Ridge",
     "slug": "EmberRidge",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "orientation": "landscape",
     "icon": "./assets/icon.png",
     "backgroundColor": "#1b0f26",
     "ios": {
       "supportsTablet": true,
-      "bundleIdentifier": "com.emberridge.app"
+      "bundleIdentifier": "com.emberridge.app",
+      "infoPlist": {
+        "NSLocalNetworkUsageDescription": "Ember Ridge finds and joins games on your Wi-Fi so you can play co-op with friends nearby.",
+        "NSBonjourServices": [
+          "_emberridge._udp"
+        ]
+      }
     },
     "android": {
       "package": "com.emberridge.app",
